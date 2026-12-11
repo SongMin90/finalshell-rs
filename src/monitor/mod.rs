@@ -461,7 +461,7 @@ if [ ! -d /proc/$P ]; then echo "进程 $P 不存在"; exit 1; fi
 echo '=== 基本信息 ==='
 ps -p $P -o pid,ppid,user,group,pcpu,pmem,rss,vsz,etime,stat,nlwp --no-headers 2>/dev/null
 echo '=== 完整命令行 ==='
-tr ' ' ' ' < /proc/$P/cmdline 2>/dev/null; echo
+xargs -0 < /proc/$P/cmdline 2>/dev/null; echo
 echo '=== 路径 ==='
 echo "cwd: $(readlink /proc/$P/cwd 2>/dev/null)"
 echo "exe: $(readlink /proc/$P/exe 2>/dev/null)"
