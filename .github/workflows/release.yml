@@ -1,0 +1,80 @@
+name: Release
+
+# 触发方式：
+#   1. 推送版本 tag（v1.0.0、v1.0.1 ...）→ 自动构建并发布
+#   2. 在 Actions 页面手动触发，填一个版本号
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "版本号，例如 v1.0.0（手动触发时请填写）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  BINARY_NAME: finalshell-rs
+  ASSET_NAME: finalshell-rs-windows-x64
+
+jobs:
+  build:
+    name: 构建 Windows x64 产物
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: 单元测试
+        run: cargo test --bin ${{ env.BINARY_NAME }} --locked
+
+      - name: 集成测试
+        run: cargo test --test ssh_integration --locked
+
+      - name: 构建 Release
+        run: cargo build --release --locked --bin ${{ env.BINARY_NAME }}
+
+      - name: 校验构建产物
+        shell: pwsh
+        run: |
+          $exe = "target/release/$env:BINARY_NAME.exe"
+          if (-not (Test-Path $exe)) { throw "构建产物不存在: $exe" }
+          $mb = (Get-Item $exe).Length / 1MB
+          Write-Host ("产物: $exe  体积: {0:N1} MB" -f $mb)
+          if ($mb -lt 1) { throw "产物体积异常，可能构建失败" }
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/release/$env:BINARY_NAME.exe" "dist/$env:ASSET_NAME.exe"
+          Compress-Archive -Path "dist/$env:ASSET_NAME.exe" -DestinationPath "dist/$env:ASSET_NAME.zip" -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: 发布到 Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/${{ env.ASSET_NAME }}.exe
+            dist/${{ env.ASSET_NAME }}.zip

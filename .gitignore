@@ -1,10 +1,45 @@
-/target
-*.class
+# ============================================================
+# 隐私红线：本地运行数据绝不入库
+# 连接配置、密码、主机密钥都在用户配置目录，任何情况下都不提交
+# ============================================================
+connections.json
+settings.json
+known_hosts.json
+vault.json
+vault.salt
+vault.key
+*.vault
+.env
+.env.*
+
+# ============================================================
+# 截图：可能包含真实主机/IP/连接名，默认一律不入库
+# 需要放文档配图时，放到 docs/ 并用 git add -f 显式添加
+# ============================================================
 *.bmp
+ui_final.png
+ui_*.png
+sidebar_zoom.png
+gui_*.png
+screenshot*.png
+*_demo.png
+*_demo.jpg
+*_shot.png
+
+# 调试/临时产物
+*.class
 *.log
 *.pid
 decoded.tsv
-ui_final.png
-sidebar_zoom.png
-gui_*.png
+*.rs.bk
+
+# ============================================================
+# 构建与工具目录
+# ============================================================
+/target
 .workbuddy/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
