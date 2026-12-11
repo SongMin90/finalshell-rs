@@ -42,6 +42,12 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, confirm_delete: bool) {
             refresh_local(tab);
         }
         ui.checkbox(&mut tab.sftp.show_hidden, "隐藏文件");
+        if ui.add(crate::ui::app::toggle_button("本地", tab.sftp.show_local)).on_hover_text("显示/隐藏本地文件栏").clicked() {
+            tab.sftp.show_local = !tab.sftp.show_local;
+            if tab.sftp.show_local {
+                refresh_local(tab);
+            }
+        }
         ui.separator();
         if ui.button("⬆ 上传").clicked() {
             upload_selected(ui, tab, &sftp);
@@ -80,17 +86,44 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, confirm_delete: bool) {
     });
     ui.separator();
 
-    // 双栏
+    // Java 版式：左目录树 + 右文件列表（本地栏可选）
     let avail_h = ui.available_height();
     ui.horizontal_top(|ui| {
-        let half_w = (ui.available_width() - 8.0) / 2.0;
-        ui.allocate_ui_with_layout(egui::vec2(half_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-            remote_pane(ui, tab, &sftp);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let tree_w = tab.sftp.tree.width.clamp(140.0, 400.0);
+        ui.allocate_ui_with_layout(egui::vec2(tree_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            tree_pane(ui, tab, &sftp);
         });
-        ui.separator();
-        ui.allocate_ui_with_layout(egui::vec2(half_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-            local_pane(ui, tab);
-        });
+        // 树宽拖拽条
+        let sep = ui.allocate_response(egui::vec2(5.0, avail_h), egui::Sense::click_and_drag());
+        if sep.hovered() || sep.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let stroke = if sep.dragged() || sep.hovered() {
+            egui::Stroke::new(2.0, ui.visuals().widgets.hovered.bg_fill)
+        } else {
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+        };
+        ui.painter().vline(sep.rect.center().x, sep.rect.y_range(), stroke);
+        if sep.dragged() {
+            let d = ui.input(|i| i.pointer.delta().x);
+            tab.sftp.tree.width = (tab.sftp.tree.width + d).clamp(140.0, 400.0);
+        }
+        let rest_w = ui.available_width();
+        if tab.sftp.show_local {
+            let half = (rest_w - 6.0) / 2.0;
+            ui.allocate_ui_with_layout(egui::vec2(half, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                remote_pane(ui, tab, &sftp);
+            });
+            ui.separator();
+            ui.allocate_ui_with_layout(egui::vec2(half, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                local_pane(ui, tab);
+            });
+        } else {
+            ui.allocate_ui_with_layout(egui::vec2(rest_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                remote_pane(ui, tab, &sftp);
+            });
+        }
     });
 
     // 传输队列详情
@@ -134,6 +167,123 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, confirm_delete: bool) {
             });
         }
     }
+}
+
+/// 文件类型描述（对齐 Java 版「类型」列）
+fn file_kind(e: &FileEntry) -> &'static str {
+    if e.is_dir {
+        "文件夹"
+    } else if e.is_symlink {
+        "链接"
+    } else {
+        "文件"
+    }
+}
+
+/// 目录树：懒加载子目录，点击目录切换右侧列表。
+fn tree_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("▤ 目录").strong().small());
+        if ui.small_button("⟳").on_hover_text("刷新树").clicked() {
+            tab.sftp.tree.root.loaded = false;
+            tab.sftp.tree.root.children.clear();
+            tab.sftp.tree.root.expanded = true;
+        }
+    });
+    ui.separator();
+
+    // 根节点懒加载
+    if !tab.sftp.tree.root.loaded && !tab.sftp.tree.root.loading {
+        request_children(&mut tab.sftp.tree.root, sftp, tab.async_runtime.as_ref());
+    }
+    let cur_path = tab.sftp.remote_path.clone();
+    let mut goto: Option<String> = None;
+    egui::ScrollArea::vertical().id_salt("sftp_tree").auto_shrink([false, false]).show(ui, |ui| {
+        draw_node(ui, &mut tab.sftp.tree.root, sftp, tab.async_runtime.as_ref(), &cur_path, &mut goto, 0);
+    });
+    if let Some(p) = goto {
+        tab.sftp.remote_path = p;
+        tab.sftp_refresh_pending = true;
+        tab.sftp.remote_selected.clear();
+    }
+}
+
+/// 递归绘制树节点
+fn draw_node(
+    ui: &mut Ui,
+    node: &mut crate::ui::tab::TreeNode,
+    sftp: &crate::sftp::SftpRef,
+    rt: Option<&tokio::runtime::Handle>,
+    cur_path: &str,
+    goto: &mut Option<String>,
+    depth: usize,
+) {
+    // 接收异步子目录结果
+    if let Some(rx) = &node.rx {
+        if let Ok(r) = rx.try_recv() {
+            node.loading = false;
+            node.loaded = true;
+            node.rx = None;
+            if let Ok(entries) = r {
+                node.children = entries.iter()
+                    .filter(|e| e.is_dir && e.name != "." && e.name != "..")
+                    .map(|e| crate::ui::tab::TreeNode {
+                        path: e.path.clone(),
+                        name: e.name.clone(),
+                        expanded: false,
+                        loaded: false,
+                        loading: false,
+                        children: Vec::new(),
+                        rx: None,
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    let is_cur = node.path == cur_path;
+    let arrow = if node.expanded { "▾" } else { "▸" };
+    let indent = depth as f32 * 12.0;
+    let resp = ui.horizontal(|ui| {
+        ui.add_space(indent);
+        let txt = RichText::new(format!("{arrow} {}", node.name)).small()
+            .color(if is_cur { Color32::from_rgb(0x9c, 0xdc, 0xfe) } else { Color32::from_rgb(0x3b, 0x8e, 0xea) });
+        ui.add(egui::Label::new(txt).sense(Sense::click()).truncate())
+    }).inner;
+    if is_cur {
+        ui.painter().rect_filled(resp.rect.expand(1.0), 2.0, ui.visuals().selection.bg_fill);
+    }
+    if resp.clicked() {
+        node.expanded = !node.expanded;
+        if node.expanded && !node.loaded && !node.loading {
+            request_children(node, sftp, rt);
+        }
+        *goto = Some(node.path.clone());
+    }
+    resp.on_hover_text(&node.path);
+
+    if node.expanded {
+        if node.loading {
+            ui.horizontal(|ui| { ui.add_space(indent + 14.0); ui.spinner(); });
+        }
+        for child in &mut node.children {
+            draw_node(ui, child, sftp, rt, cur_path, goto, depth + 1);
+        }
+    }
+}
+
+/// 发起子目录异步加载
+fn request_children(node: &mut crate::ui::tab::TreeNode, sftp: &crate::sftp::SftpRef, rt: Option<&tokio::runtime::Handle>) {
+    let Some(rt) = rt else { return };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sftp2 = sftp.clone();
+    let path = node.path.clone();
+    node.loading = true;
+    node.rx = Some(rx);
+    rt.spawn(async move {
+        let r = sftp::list_remote(&sftp2, &path, false).await;
+        let _ = tx.send(r);
+    });
 }
 
 fn remote_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
@@ -184,15 +334,48 @@ fn remote_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
         ui.colored_label(Color32::from_rgb(0xf1, 0x4c, 0x4c), e);
     }
 
-    // 表头
+    // 表头（可点击排序）：名称 / 大小 / 类型 / 修改时间 / 权限 / 用户组
+    let cols: [(&str, f32); 6] = [("名称", 210.0), ("大小", 78.0), ("类型", 62.0), ("修改时间", 126.0), ("权限", 92.0), ("用户/用户组", 100.0)];
     ui.horizontal(|ui| {
-        ui.add_sized([200.0, 18.0], egui::Label::new(RichText::new("名称").strong()));
-        ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new("大小").strong()));
-        ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new("权限").strong()));
-        ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new("修改时间").strong()));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, (name, w)) in cols.iter().enumerate() {
+            let arrow = if tab.sftp.sort_col == i { if tab.sftp.sort_asc { " ▲" } else { " ▼" } } else { "" };
+            let label = egui::Label::new(RichText::new(format!("{name}{arrow}")).strong().small()).sense(Sense::click());
+            if ui.add_sized([*w, 18.0], label).clicked() {
+                if tab.sftp.sort_col == i {
+                    tab.sftp.sort_asc = !tab.sftp.sort_asc;
+                } else {
+                    tab.sftp.sort_col = i;
+                    tab.sftp.sort_asc = true;
+                }
+            }
+        }
     });
     ui.separator();
 
+    // 排序后的索引（保持与 remote_selected 的原索引对应）
+    let mut order: Vec<usize> = (0..tab.sftp.remote_entries.len()).collect();
+    {
+        let e = &tab.sftp.remote_entries;
+        let col = tab.sftp.sort_col;
+        let asc = tab.sftp.sort_asc;
+        order.sort_by(|&a, &b| {
+            // 目录始终排前
+            let d = e[b].is_dir.cmp(&e[a].is_dir);
+            if d != std::cmp::Ordering::Equal {
+                return d;
+            }
+            let ord = match col {
+                1 => e[a].size.cmp(&e[b].size),
+                2 => file_kind(&e[a]).cmp(file_kind(&e[b])),
+                3 => e[a].mtime.cmp(&e[b].mtime),
+                4 => e[a].permissions.cmp(&e[b].permissions),
+                5 => e[a].user.cmp(&e[b].user),
+                _ => e[a].name.to_lowercase().cmp(&e[b].name.to_lowercase()),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
+    }
     let entries = tab.sftp.remote_entries.clone();
     let selected = tab.sftp.remote_selected.clone();
     ScrollArea::vertical().id_salt("remote_files").show(ui, |ui| {
@@ -202,7 +385,8 @@ fn remote_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
             tab.sftp.remote_path = sftp::normalize_remote(&tab.sftp.remote_path, "..");
             tab.sftp_refresh_pending = true;
         }
-        for (i, entry) in entries.iter().enumerate() {
+        for &i in &order {
+            let entry = &entries[i];
             let is_sel = selected.contains(&i);
             let icon = if entry.is_dir { "▤" } else if entry.is_symlink { "⊙" } else { "▫" };
             let text = format!("{icon} {}", entry.name);
@@ -210,11 +394,19 @@ fn remote_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
             if entry.is_dir {
                 rt = rt.color(Color32::from_rgb(0x3b, 0x8e, 0xea));
             }
+            let owner = match (&entry.user, &entry.group) {
+                (Some(u), Some(g)) if !u.is_empty() && !g.is_empty() => format!("{u}/{g}"),
+                (Some(u), _) if !u.is_empty() => u.clone(),
+                _ => format!("{}:{}", entry.uid.unwrap_or(0), entry.gid.unwrap_or(0)),
+            };
             let resp = ui.horizontal(|ui| {
-                let label = ui.add_sized([200.0, 18.0], egui::Label::new(rt).sense(Sense::click()).truncate());
-                ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(entry.size_human()).monospace().small()));
-                ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new(entry.perm_string()).monospace().small()));
-                ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(entry.mtime_string()).monospace().small()));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let label = ui.add_sized([210.0, 18.0], egui::Label::new(rt).sense(Sense::click()).truncate());
+                ui.add_sized([78.0, 18.0], egui::Label::new(RichText::new(entry.size_human()).monospace().small()));
+                ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(file_kind(entry)).small()));
+                ui.add_sized([126.0, 18.0], egui::Label::new(RichText::new(entry.mtime_string()).monospace().small()));
+                ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(entry.perm_string()).monospace().small()));
+                ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new(owner).small().color(Color32::GRAY)));
                 label
             }).inner;
 

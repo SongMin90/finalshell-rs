@@ -226,11 +226,13 @@ pub enum CursorStyle {
     Bar,
 }
 
+/// 应用主题：仅深色（保留枚举以兼容旧配置文件）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AppTheme {
     #[default]
+    /// 旧配置里的 "Light" 也映射到深色，避免反序列化失败丢配置
+    #[serde(alias = "Light")]
     Dark,
-    Light,
 }
 
 /// 全局设置

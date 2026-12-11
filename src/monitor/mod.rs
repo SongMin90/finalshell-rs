@@ -46,6 +46,23 @@ pub struct ProcessInfo {
     pub command: String,
 }
 
+/// 单个网络接口的速率与累计流量
+#[derive(Debug, Clone, Default)]
+pub struct NetInterface {
+    pub name: String,
+    pub rx_rate: f64,
+    pub tx_rate: f64,
+    pub rx_total: u64,
+    pub tx_total: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_errors: u64,
+    pub tx_errors: u64,
+    pub rx_dropped: u64,
+    pub tx_dropped: u64,
+    pub addr: String,
+}
+
 /// 磁盘分区
 #[derive(Debug, Clone)]
 pub struct DiskInfo {
@@ -63,6 +80,7 @@ pub struct MonitorHistory {
     pub capacity: usize,
     pub processes: Vec<ProcessInfo>,
     pub disks: Vec<DiskInfo>,
+    pub interfaces: Vec<NetInterface>,
     pub hostname: String,
     pub os: String,
     pub kernel: String,
@@ -79,6 +97,7 @@ impl MonitorHistory {
             capacity,
             processes: Vec::new(),
             disks: Vec::new(),
+            interfaces: Vec::new(),
             hostname: String::new(),
             os: String::new(),
             kernel: String::new(),
@@ -133,6 +152,8 @@ echo '===CPUMODEL==='
 grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'
 echo '===CORES==='
 grep -c '^processor' /proc/cpuinfo
+echo '===IPADDR==='
+ip -o -4 addr show 2>/dev/null | awk '{print $2, $4}'
 echo '===END==='
 "#;
 
@@ -164,6 +185,8 @@ pub struct MonitorCollector {
     prev_cpu: Option<(u64, u64)>,
     prev_cores: Vec<(u64, u64)>,
     prev_net: Option<(u64, u64)>,
+    prev_ifaces: std::collections::HashMap<String, (u64, u64)>,
+    iface_addrs: std::collections::HashMap<String, String>,
     prev_disk: Option<(u64, u64)>,
     prev_time: Option<Instant>,
     pub history: MonitorHistory,
@@ -176,6 +199,8 @@ impl MonitorCollector {
             prev_cpu: None,
             prev_cores: Vec::new(),
             prev_net: None,
+            prev_ifaces: std::collections::HashMap::new(),
+            iface_addrs: std::collections::HashMap::new(),
             prev_disk: None,
             prev_time: None,
             history: MonitorHistory::new(capacity),
@@ -266,6 +291,8 @@ impl MonitorCollector {
         if let Some(net_sec) = sections.get("NET") {
             let mut rx = 0u64;
             let mut tx = 0u64;
+            let mut ifaces = Vec::new();
+            let mut cur_map = std::collections::HashMap::new();
             for line in net_sec.lines() {
                 if let Some((iface, rest)) = line.split_once(':') {
                     let iface = iface.trim();
@@ -273,9 +300,27 @@ impl MonitorCollector {
                         continue;
                     }
                     let vals: Vec<u64> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
-                    if vals.len() >= 9 {
+                    // rx: bytes packets errs drop fifo frame compressed multicast
+                    // tx: bytes packets errs drop fifo colls carrier compressed
+                    if vals.len() >= 16 {
                         rx += vals[0];
                         tx += vals[8];
+                        let (prx, ptx) = self.prev_ifaces.get(iface).copied().unwrap_or((vals[0], vals[8]));
+                        ifaces.push(NetInterface {
+                            name: iface.to_string(),
+                            rx_rate: vals[0].saturating_sub(prx) as f64 / elapsed,
+                            tx_rate: vals[8].saturating_sub(ptx) as f64 / elapsed,
+                            rx_total: vals[0],
+                            tx_total: vals[8],
+                            rx_packets: vals[1],
+                            tx_packets: vals[9],
+                            rx_errors: vals[2],
+                            tx_errors: vals[10],
+                            rx_dropped: vals[3],
+                            tx_dropped: vals[11],
+                            addr: self.iface_addrs.get(iface).cloned().unwrap_or_default(),
+                        });
+                        cur_map.insert(iface.to_string(), (vals[0], vals[8]));
                     }
                 }
             }
@@ -284,6 +329,9 @@ impl MonitorCollector {
                 sample.net_tx = tx.saturating_sub(ptx) as f64 / elapsed;
             }
             self.prev_net = Some((rx, tx));
+            self.prev_ifaces = cur_map;
+            ifaces.sort_by(|a, b| b.rx_rate.partial_cmp(&a.rx_rate).unwrap_or(std::cmp::Ordering::Equal));
+            self.history.interfaces = ifaces;
         }
 
         // 磁盘 IO（累加所有物理设备，跳过分区/loop/ram）
@@ -351,6 +399,21 @@ impl MonitorCollector {
                 self.history.kernel = sec.get("KERNEL").map(|s| s.trim().to_string()).unwrap_or_default();
                 self.history.cpu_model = sec.get("CPUMODEL").map(|s| s.trim().to_string()).unwrap_or_default();
                 self.history.cpu_cores_count = sec.get("CORES").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                if let Some(ip_sec) = sec.get("IPADDR") {
+                    let mut map = std::collections::HashMap::new();
+                    for line in ip_sec.lines() {
+                        let mut it = line.split_whitespace();
+                        if let (Some(name), Some(cidr)) = (it.next(), it.next()) {
+                            map.insert(name.to_string(), cidr.to_string());
+                        }
+                    }
+                    self.iface_addrs = map;
+                    for i in &mut self.history.interfaces {
+                        if let Some(a) = self.iface_addrs.get(&i.name) {
+                            i.addr = a.clone();
+                        }
+                    }
+                }
             }
         }
 
@@ -388,6 +451,35 @@ impl MonitorCollector {
             self.history.disks = disks;
         }
     }
+}
+
+/// 采集单个进程详情：基本信息 + 状态 + 完整命令行 + IO + 连接。
+pub async fn collect_process_detail(session: &Arc<SessionHandle>, pid: u32) -> anyhow::Result<String> {
+    let script = format!(
+        r#"P={pid}
+if [ ! -d /proc/$P ]; then echo "进程 $P 不存在"; exit 1; fi
+echo '=== 基本信息 ==='
+ps -p $P -o pid,ppid,user,group,pcpu,pmem,rss,vsz,etime,stat,nlwp --no-headers 2>/dev/null
+echo '=== 完整命令行 ==='
+tr ' ' ' ' < /proc/$P/cmdline 2>/dev/null; echo
+echo '=== 路径 ==='
+echo "cwd: $(readlink /proc/$P/cwd 2>/dev/null)"
+echo "exe: $(readlink /proc/$P/exe 2>/dev/null)"
+echo '=== 状态 ==='
+grep -E '^(Name|State|PPid|Threads|VmPeak|VmSize|VmRSS|VmSwap):' /proc/$P/status 2>/dev/null
+echo '=== IO ==='
+grep -E '^(rchar|wchar|read_bytes|write_bytes):' /proc/$P/io 2>/dev/null
+echo '=== 打开文件数 ==='
+ls /proc/$P/fd 2>/dev/null | wc -l
+echo '=== 网络连接(前20) ==='
+(command -v ss >/dev/null 2>&1 && ss -tanp 2>/dev/null | grep "pid=$P," | head -20) || (command -v netstat >/dev/null 2>&1 && netstat -tanp 2>/dev/null | grep "^tcp.*$P/" | head -20)
+"#
+    );
+    let o = session.exec_async(&script, 10).await?;
+    if o.stdout.trim().is_empty() {
+        anyhow::bail!("{}", if o.stderr.trim().is_empty() { "无输出（进程可能已退出或权限不足）" } else { o.stderr.trim() });
+    }
+    Ok(o.stdout)
 }
 
 /// 解析 ps -eo pid,user,pcpu,pmem,rss,args 输出（跳过表头）。

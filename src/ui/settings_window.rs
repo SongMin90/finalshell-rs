@@ -1,6 +1,6 @@
 //! 全局设置窗口。
 
-use crate::config::{AppTheme, CursorStyle, Settings};
+use crate::config::{CursorStyle, Settings};
 
 pub fn show(ctx: &egui::Context, settings: &mut Settings, open: &mut bool, changed: &mut bool) {
     let mut save = false;
@@ -14,10 +14,7 @@ pub fn show(ctx: &egui::Context, settings: &mut Settings, open: &mut bool, chang
                 ui.heading("外观");
                 egui::Grid::new("set_appearance").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("主题:");
-                    ui.horizontal(|ui| {
-                        if ui.selectable_value(&mut settings.theme, AppTheme::Dark, "深色").changed() { *changed = true; }
-                        if ui.selectable_value(&mut settings.theme, AppTheme::Light, "浅色").changed() { *changed = true; }
-                    });
+                    ui.label("深色");
                     ui.end_row();
 
                     ui.label("终端配色:");

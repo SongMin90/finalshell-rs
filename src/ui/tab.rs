@@ -68,6 +68,45 @@ pub struct SftpPanel {
     /// 排序
     pub sort_col: usize,
     pub sort_asc: bool,
+    /// 远程目录树
+    pub tree: RemoteTree,
+    /// 是否显示本地栏（Java 版默认只显示远程树+列表）
+    pub show_local: bool,
+}
+
+/// 远程目录树节点
+pub struct TreeNode {
+    pub path: String,
+    pub name: String,
+    pub expanded: bool,
+    pub loaded: bool,
+    pub loading: bool,
+    pub children: Vec<TreeNode>,
+    pub rx: Option<std::sync::mpsc::Receiver<anyhow::Result<Vec<FileEntry>>>>,
+}
+
+/// 远程目录树状态
+pub struct RemoteTree {
+    pub root: TreeNode,
+    /// 树栏宽度
+    pub width: f32,
+}
+
+impl Default for RemoteTree {
+    fn default() -> Self {
+        Self {
+            root: TreeNode {
+                path: "/".into(),
+                name: "/".into(),
+                expanded: true,
+                loaded: false,
+                loading: false,
+                children: Vec::new(),
+                rx: None,
+            },
+            width: 210.0,
+        }
+    }
 }
 
 impl Default for SftpPanel {
@@ -90,6 +129,8 @@ impl Default for SftpPanel {
             editing_local_path: None,
             sort_col: 0,
             sort_asc: true,
+            tree: RemoteTree::default(),
+            show_local: false,
         }
     }
 }
@@ -142,10 +183,47 @@ pub struct Tab {
     pub pending_remote_list: Option<std::sync::mpsc::Receiver<anyhow::Result<Vec<FileEntry>>>>,
     /// 待接收的编辑文件内容
     pub pending_edit_load: Option<std::sync::mpsc::Receiver<anyhow::Result<Vec<u8>>>>,
-    /// 监控面板子标签 0=进程 1=磁盘
+    /// 监控面板子标签 0=进程 1=磁盘 2=网络
     pub monitor_tab: usize,
     /// kill pid 输入
     pub kill_pid: String,
+    /// 监控栏宽度（可拖拽）
+    pub monitor_width: f32,
+    /// SFTP 栏高度（可拖拽）
+    pub sftp_height: f32,
+    /// 进程排序列 0=PID 1=用户 2=CPU 3=内存 4=RSS 5=命令
+    pub proc_sort_col: usize,
+    pub proc_sort_asc: bool,
+    /// 双击查看的进程详情
+    pub proc_detail: Option<ProcDetail>,
+    /// 上次监控快照（try_lock 失败时复用，防闪烁）
+    pub monitor_cache: Option<MonitorSnapshot>,
+}
+
+/// 进程详情（双击进程后异步采集）
+pub struct ProcDetail {
+    pub pid: u32,
+    pub command: String,
+    pub user: String,
+    pub loading: bool,
+    pub text: String,
+    pub error: Option<String>,
+    pub rx: Option<std::sync::mpsc::Receiver<anyhow::Result<String>>>,
+}
+
+/// 监控面板渲染快照
+#[derive(Clone, Default)]
+pub struct MonitorSnapshot {
+    pub samples: Vec<crate::monitor::MonitorSample>,
+    pub processes: Vec<crate::monitor::ProcessInfo>,
+    pub disks: Vec<crate::monitor::DiskInfo>,
+    pub interfaces: Vec<crate::monitor::NetInterface>,
+    pub hostname: String,
+    pub os: String,
+    pub kernel: String,
+    pub cpu_model: String,
+    pub cores: usize,
+    pub error: Option<String>,
 }
 
 /// SFTP 操作对话框
@@ -226,6 +304,12 @@ impl Tab {
             pending_edit_load: None,
             monitor_tab: 0,
             kill_pid: String::new(),
+            monitor_width: 330.0,
+            sftp_height: 260.0,
+            proc_sort_col: 2,
+            proc_sort_asc: false,
+            proc_detail: None,
+            monitor_cache: None,
         }
     }
 
@@ -263,6 +347,12 @@ impl Tab {
             pending_edit_load: None,
             monitor_tab: 0,
             kill_pid: String::new(),
+            monitor_width: 330.0,
+            sftp_height: 260.0,
+            proc_sort_col: 2,
+            proc_sort_asc: false,
+            proc_detail: None,
+            monitor_cache: None,
         })
     }
 

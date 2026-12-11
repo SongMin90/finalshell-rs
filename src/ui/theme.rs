@@ -1,12 +1,12 @@
-//! 应用主题：FinalShell 风格深色/浅色。
+//! 应用主题：FinalShell 风格深色（唯一主题）。
 
 use crate::config::AppTheme;
 use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
 
-pub fn apply(ctx: &egui::Context, theme: AppTheme) {
+pub fn apply(ctx: &egui::Context, _theme: AppTheme) {
     let mut style = Style::default();
-    match theme {
-        AppTheme::Dark => {
+    {
+        {
             let mut v = Visuals::dark();
             v.override_text_color = Some(Color32::from_rgb(0xd4, 0xd4, 0xd4));
             v.panel_fill = Color32::from_rgb(0x25, 0x25, 0x26);
@@ -30,15 +30,6 @@ pub fn apply(ctx: &egui::Context, theme: AppTheme) {
             v.error_fg_color = Color32::from_rgb(0xf1, 0x4c, 0x4c);
             style.visuals = v;
         }
-        AppTheme::Light => {
-            let mut v = Visuals::light();
-            v.panel_fill = Color32::from_rgb(0xf3, 0xf3, 0xf3);
-            v.window_fill = Color32::from_rgb(0xff, 0xff, 0xff);
-            v.extreme_bg_color = Color32::from_rgb(0xff, 0xff, 0xff);
-            v.widgets.active.bg_fill = Color32::from_rgb(0x00, 0x7a, 0xcc);
-            v.selection.bg_fill = Color32::from_rgb(0xad, 0xd6, 0xff);
-            style.visuals = v;
-        }
     }
     style.spacing.item_spacing = egui::vec2(6.0, 4.0);
     style.spacing.button_padding = egui::vec2(8.0, 3.0);
@@ -52,12 +43,10 @@ pub fn apply(ctx: &egui::Context, theme: AppTheme) {
         spread: 0,
         color: Color32::from_black_alpha(96),
     };
-    let t = match theme {
-        AppTheme::Dark => egui::Theme::Dark,
-        AppTheme::Light => egui::Theme::Light,
-    };
-    ctx.set_style_of(t, style);
-    ctx.set_theme(t);
+    // 两种 egui Theme 都套用深色样式，避免系统浅色模式下控件回退成亮色
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+    ctx.set_theme(egui::Theme::Dark);
 }
 
 /// 状态颜色

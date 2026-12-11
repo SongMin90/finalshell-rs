@@ -348,53 +348,74 @@ impl App {
                 return;
             }
 
-            // 底部 SFTP 面板高度
+            // FinalShell Java 版布局：左侧监控栏 + 右侧（终端在上、SFTP 在下）
             let sftp_open = self.tabs[active].sftp_open;
             let monitor_open = self.tabs[active].monitor_open;
             let total_h = ui.available_height();
-            let sftp_h = if sftp_open { (total_h * 0.35).min(300.0) } else { 0.0 };
-            let term_h = total_h - sftp_h - if sftp_open { 6.0 } else { 0.0 };
-
-            let monitor_w = if monitor_open { 320.0 } else { 0.0 };
+            let max_sftp_h = (total_h - 160.0).max(140.0);
+            let sftp_h = if sftp_open { self.tabs[active].sftp_height.clamp(140.0, max_sftp_h) } else { 0.0 };
 
             ui.horizontal_top(|ui| {
-                let term_w = ui.available_width() - monitor_w - if monitor_open { 6.0 } else { 0.0 };
-                ui.allocate_ui_with_layout(egui::vec2(term_w, total_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                    // 终端工具栏
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // ── 左侧监控栏（连接栏由 Panel::left 提供）
+                if monitor_open {
+                    let monitor_w = self.tabs[active].monitor_width.clamp(240.0, 560.0);
+                    ui.allocate_ui_with_layout(egui::vec2(monitor_w, total_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        egui::ScrollArea::vertical().id_salt("monitor_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                            monitor_panel::show(ui, &mut self.tabs[active]);
+                        });
+                    });
+                    // 竖分隔条：右拖变宽
+                    let sep = ui.allocate_response(egui::vec2(5.0, total_h), egui::Sense::click_and_drag());
+                    if sep.hovered() || sep.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    let stroke = drag_stroke(ui, &sep);
+                    ui.painter().vline(sep.rect.center().x, sep.rect.y_range(), stroke);
+                    if sep.dragged() {
+                        let delta = ui.input(|i| i.pointer.delta().x);
+                        self.tabs[active].monitor_width = (self.tabs[active].monitor_width + delta).clamp(240.0, 560.0);
+                    }
+                }
+
+                // ── 右侧：终端 + 底部 SFTP
+                let right_w = ui.available_width();
+                ui.allocate_ui_with_layout(egui::vec2(right_w, total_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     self.render_term_toolbar(ui, active);
-                    // 终端
-                    ui.allocate_ui_with_layout(egui::vec2(term_w, term_h - 28.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    let toolbar_h = 26.0;
+                    let sep_h = if sftp_open { 5.0 } else { 0.0 };
+                    let term_h = (total_h - toolbar_h - sftp_h - sep_h).max(80.0);
+                    ui.allocate_ui_with_layout(egui::vec2(right_w, term_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         let settings = self.store.settings.clone();
                         let out = self.tabs[active].render_terminal(ui, &settings, true);
                         if out.bell && settings.audible_bell {
-                            // 简单蜂鸣（Windows）
                             #[cfg(windows)]
                             {
-                                std::thread::spawn(|| {
-                                    // MessageBeep
-                                    unsafe { windows_beep() };
-                                });
+                                std::thread::spawn(|| unsafe { windows_beep() });
                             }
                         }
                     });
-                    // SFTP
                     if sftp_open {
-                        ui.separator();
-                        ui.allocate_ui_with_layout(egui::vec2(term_w, sftp_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        // 横分隔条：上拖变高
+                        let sep = ui.allocate_response(egui::vec2(right_w, sep_h), egui::Sense::click_and_drag());
+                        if sep.hovered() || sep.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        }
+                        let stroke = drag_stroke(ui, &sep);
+                        ui.painter().hline(sep.rect.x_range(), sep.rect.center().y, stroke);
+                        if sep.dragged() {
+                            let delta = ui.input(|i| i.pointer.delta().y);
+                            self.tabs[active].sftp_height = (self.tabs[active].sftp_height - delta).clamp(140.0, max_sftp_h);
+                        }
+                        let sftp_h = self.tabs[active].sftp_height.clamp(140.0, max_sftp_h);
+                        ui.allocate_ui_with_layout(egui::vec2(right_w, sftp_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             let confirm_delete = self.store.settings.confirm_delete;
                             let tab = &mut self.tabs[active];
                             sftp_panel::show(ui, tab, confirm_delete);
                         });
                     }
                 });
-                if monitor_open {
-                    ui.separator();
-                    ui.allocate_ui_with_layout(egui::vec2(monitor_w, total_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        egui::ScrollArea::vertical().id_salt("monitor_scroll").show(ui, |ui| {
-                            monitor_panel::show(ui, &mut self.tabs[active]);
-                        });
-                    });
-                }
             });
 
             // 处理 SFTP 对话框
@@ -418,14 +439,14 @@ impl App {
                     ui.colored_label(theme::status_color(&s), s.label());
                 }
                 ui.separator();
-                if ui.small_button("▤ 文件").on_hover_text("SFTP 文件管理 (F2)").clicked() {
+                if ui.add(toggle_button("▤ 文件", tab.sftp_open)).on_hover_text("SFTP 文件管理 (F2)").clicked() {
                     tab.sftp_open = !tab.sftp_open;
                     if tab.sftp_open {
                         sftp_panel::refresh_local(tab);
                         tab.sftp_refresh_pending = true;
                     }
                 }
-                if ui.small_button("▦ 监控").on_hover_text("服务器监控 (F3)").clicked() {
+                if ui.add(toggle_button("▦ 监控", tab.monitor_open)).on_hover_text("服务器监控 (F3)").clicked() {
                     tab.monitor_open = !tab.monitor_open;
                 }
                 if ui.small_button("⎆ 重连").clicked() {
@@ -1148,6 +1169,28 @@ impl App {
                 self.quit_confirm = false;
             }
         }
+    }
+}
+
+/// 开关式小按钮：开启态用强调色填充，直观反映面板状态。
+pub fn toggle_button(text: &str, on: bool) -> egui::Button<'static> {
+    let btn = egui::Button::new(egui::RichText::new(text.to_owned()).small()).small();
+    if on {
+        btn.fill(egui::Color32::from_rgb(0x1f, 0x6f, 0xb5))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3b, 0x8e, 0xea)))
+    } else {
+        btn
+    }
+}
+
+/// 拖拽分隔条描边：拖拽/悬停时高亮。
+fn drag_stroke(ui: &egui::Ui, resp: &egui::Response) -> egui::Stroke {
+    if resp.dragged() {
+        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill)
+    } else if resp.hovered() {
+        egui::Stroke::new(2.0, ui.visuals().widgets.hovered.bg_fill)
+    } else {
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
     }
 }
 
