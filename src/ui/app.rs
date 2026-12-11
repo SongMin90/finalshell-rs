@@ -43,6 +43,9 @@ pub struct App {
     pub current_ui_font: f32,
     /// 启动自动连接已处理
     pub auto_connect_done: bool,
+    /// 侧栏折叠分组（从 settings 载入，变更后回写）
+    pub collapsed_groups: HashSet<String>,
+    pub local_group_collapsed: bool,
 }
 
 impl App {
@@ -68,6 +71,11 @@ impl App {
 
         // 后台探测本地 shell（含 WSL），避免 UI 线程跑外部进程
         crate::local_pty::warm_up_shells();
+        // 后台加载 IP 归属地库（约 27MB，懒加载一次）
+        crate::monitor::ipdb::warm_up();
+
+        let collapsed_groups: HashSet<String> = store.settings.collapsed_groups.iter().cloned().collect();
+        let local_group_collapsed = store.settings.local_group_collapsed;
 
         Self {
             current_theme: store.settings.theme,
@@ -93,6 +101,8 @@ impl App {
             delete_conn_confirm: None,
             fonts_dirty: false,
             auto_connect_done: false,
+            collapsed_groups,
+            local_group_collapsed,
         }
     }
 
@@ -203,6 +213,17 @@ impl App {
             SidebarAction::OpenLocal(cmd, name) => self.open_local_tab(cmd, name),
             SidebarAction::ToggleSnippets => self.show_snippets = !self.show_snippets,
             SidebarAction::OpenSettings => self.settings_open = true,
+            SidebarAction::CollapseChanged => {
+                let mut v: Vec<String> = self.collapsed_groups.iter().cloned().collect();
+                v.sort();
+                self.store.settings.collapsed_groups = v;
+                self.store.settings.local_group_collapsed = self.local_group_collapsed;
+                self.settings_changed = true;
+            }
+            SidebarAction::ToggleSidebar => {
+                self.store.settings.sidebar_collapsed = !self.store.settings.sidebar_collapsed;
+                self.settings_changed = true;
+            }
         }
     }
 
@@ -476,15 +497,6 @@ impl App {
             if ui.small_button("A+").clicked() {
                 tab.font_size = (tab.font_size + 1.0).min(32.0);
             }
-            // 配色
-            egui::ComboBox::from_id_salt("tab_scheme")
-                .selected_text(&tab.scheme_name)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for s in crate::term::colors::all() {
-                        ui.selectable_value(&mut tab.scheme_name, s.name.to_string(), s.name);
-                    }
-                });
             // 状态消息
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !tab.status_msg.is_empty() && tab.status_time.elapsed().as_secs() < 8 {
@@ -936,6 +948,17 @@ impl eframe::App for App {
 
         // 左侧边栏
         if self.store.settings.show_sidebar {
+            if self.store.settings.sidebar_collapsed {
+                egui::Panel::left("sidebar_rail")
+                    .exact_size(30.0)
+                    .resizable(false)
+                    .show(ui, |ui| {
+                        if sidebar::show_rail(ui) {
+                            self.store.settings.sidebar_collapsed = false;
+                            self.settings_changed = true;
+                        }
+                    });
+            } else {
             egui::Panel::left("sidebar")
                 .default_size(240.0)
                 .size_range(180.0..=400.0)
@@ -957,11 +980,20 @@ impl eframe::App for App {
                         }
                     } else {
                         let online = self.online_ids();
-                        if let Some(action) = sidebar::show(ui, &self.store.connections, &mut self.sidebar_filter, self.show_snippets, &online) {
+                        let action = sidebar::show(
+                            ui,
+                            &self.store.connections,
+                            &mut self.sidebar_filter,
+                            &online,
+                            &mut self.collapsed_groups,
+                            &mut self.local_group_collapsed,
+                        );
+                        if let Some(action) = action {
                             self.handle_sidebar_action(action);
                         }
                     }
                 });
+            }
         }
 
         // 状态栏
@@ -1184,7 +1216,7 @@ pub fn toggle_button(text: &str, on: bool) -> egui::Button<'static> {
 }
 
 /// 拖拽分隔条描边：拖拽/悬停时高亮。
-fn drag_stroke(ui: &egui::Ui, resp: &egui::Response) -> egui::Stroke {
+pub(crate) fn drag_stroke(ui: &egui::Ui, resp: &egui::Response) -> egui::Stroke {
     if resp.dragged() {
         egui::Stroke::new(2.0, ui.visuals().selection.bg_fill)
     } else if resp.hovered() {

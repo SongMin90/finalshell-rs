@@ -149,19 +149,7 @@ impl ConnEditor {
                                 ui.end_row();
 
                                 ui.label("配色方案:");
-                                let current = self.profile.color_scheme.clone().unwrap_or_else(|| "默认".into());
-                                egui::ComboBox::from_id_salt("scheme")
-                                    .selected_text(current)
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(self.profile.color_scheme.is_none(), "默认").clicked() {
-                                            self.profile.color_scheme = None;
-                                        }
-                                        for s in crate::term::colors::all() {
-                                            if ui.selectable_label(self.profile.color_scheme.as_deref() == Some(s.name), s.name).clicked() {
-                                                self.profile.color_scheme = Some(s.name.to_string());
-                                            }
-                                        }
-                                    });
+                                ui.label("FinalShell 深色");
                                 ui.end_row();
 
                                 ui.label("字号:");

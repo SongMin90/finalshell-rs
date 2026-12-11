@@ -169,6 +169,37 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, confirm_delete: bool) {
     }
 }
 
+/// 可选中行：先占位画底色，再在同一矩形内绘制内容。
+///
+/// egui 的 painter 是追加式的，行内容画完后再 `rect_filled` 会盖住文字；
+/// 这里预先分配整行矩形并先画背景，子 UI 的文字随后绘制，因此永远在底色之上。
+fn selectable_row(
+    ui: &mut Ui,
+    selected: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let row_h = 19.0;
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, row_h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&response, selected);
+        if selected || response.hovered() {
+            ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+        }
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(egui::vec2(3.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.set_clip_rect(rect);
+        // 关掉标签可选：否则行内 Label 自带 click+drag 感应且在行矩形之上，
+        // 命中测试会把悬停/点击判给文字而不是整行（表现为点不中行）
+        child.style_mut().interaction.selectable_labels = false;
+        add_contents(&mut child);
+    }
+    response
+}
+
 /// 文件类型描述（对齐 Java 版「类型」列）
 fn file_kind(e: &FileEntry) -> &'static str {
     if e.is_dir {
@@ -244,15 +275,13 @@ fn draw_node(
     let is_cur = node.path == cur_path;
     let arrow = if node.expanded { "▾" } else { "▸" };
     let indent = depth as f32 * 12.0;
-    let resp = ui.horizontal(|ui| {
+    let txt_color = if is_cur { Color32::WHITE } else { Color32::from_rgb(0x6f, 0xb3, 0xf2) };
+    // 先分配整行并画底色，再在行内画文字 —— 保证高亮不覆盖文字
+    let name = node.name.clone();
+    let resp = selectable_row(ui, is_cur, |ui| {
         ui.add_space(indent);
-        let txt = RichText::new(format!("{arrow} {}", node.name)).small()
-            .color(if is_cur { Color32::from_rgb(0x9c, 0xdc, 0xfe) } else { Color32::from_rgb(0x3b, 0x8e, 0xea) });
-        ui.add(egui::Label::new(txt).sense(Sense::click()).truncate())
-    }).inner;
-    if is_cur {
-        ui.painter().rect_filled(resp.rect.expand(1.0), 2.0, ui.visuals().selection.bg_fill);
-    }
+        ui.add(egui::Label::new(RichText::new(format!("{arrow} {name}")).small().color(txt_color)).truncate());
+    });
     if resp.clicked() {
         node.expanded = !node.expanded;
         if node.expanded && !node.loaded && !node.loading {
@@ -399,20 +428,19 @@ fn remote_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
                 (Some(u), _) if !u.is_empty() => u.clone(),
                 _ => format!("{}:{}", entry.uid.unwrap_or(0), entry.gid.unwrap_or(0)),
             };
-            let resp = ui.horizontal(|ui| {
+            let size_h = entry.size_human();
+            let kind = file_kind(entry);
+            let mtime = entry.mtime_string();
+            let perm = entry.perm_string();
+            let resp = selectable_row(ui, is_sel, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let label = ui.add_sized([210.0, 18.0], egui::Label::new(rt).sense(Sense::click()).truncate());
-                ui.add_sized([78.0, 18.0], egui::Label::new(RichText::new(entry.size_human()).monospace().small()));
-                ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(file_kind(entry)).small()));
-                ui.add_sized([126.0, 18.0], egui::Label::new(RichText::new(entry.mtime_string()).monospace().small()));
-                ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(entry.perm_string()).monospace().small()));
+                ui.add_sized([210.0, 18.0], egui::Label::new(rt).truncate());
+                ui.add_sized([78.0, 18.0], egui::Label::new(RichText::new(size_h).monospace().small()));
+                ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(kind).small()));
+                ui.add_sized([126.0, 18.0], egui::Label::new(RichText::new(mtime).monospace().small()));
+                ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(perm).monospace().small()));
                 ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new(owner).small().color(Color32::GRAY)));
-                label
-            }).inner;
-
-            if is_sel {
-                ui.painter().rect_filled(resp.rect.expand(1.0), 2.0, ui.visuals().selection.bg_fill);
-            }
+            });
             if resp.clicked() {
                 if ui.input(|i| i.modifiers.ctrl) {
                     if is_sel {
@@ -508,15 +536,14 @@ fn local_pane(ui: &mut Ui, tab: &mut Tab) {
             if entry.is_dir {
                 rt = rt.color(Color32::from_rgb(0x23, 0xd1, 0x8b));
             }
-            let resp = ui.horizontal(|ui| {
-                let label = ui.add_sized([200.0, 18.0], egui::Label::new(rt).sense(Sense::click()).truncate());
-                ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(entry.size_human()).monospace().small()));
-                ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(entry.mtime_string()).monospace().small()));
-                label
-            }).inner;
-            if is_sel {
-                ui.painter().rect_filled(resp.rect.expand(1.0), 2.0, ui.visuals().selection.bg_fill);
-            }
+            let size_h = entry.size_human();
+            let mtime = entry.mtime_string();
+            let resp = selectable_row(ui, is_sel, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_sized([200.0, 18.0], egui::Label::new(rt).truncate());
+                ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(size_h).monospace().small()));
+                ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(mtime).monospace().small()));
+            });
             if resp.clicked() {
                 if ui.input(|i| i.modifiers.ctrl) {
                     if is_sel { tab.sftp.local_selected.retain(|&x| x != i); } else { tab.sftp.local_selected.push(i); }

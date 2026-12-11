@@ -18,15 +18,7 @@ pub fn show(ctx: &egui::Context, settings: &mut Settings, open: &mut bool, chang
                     ui.end_row();
 
                     ui.label("终端配色:");
-                    egui::ComboBox::from_id_salt("set_scheme")
-                        .selected_text(&settings.color_scheme)
-                        .show_ui(ui, |ui| {
-                            for s in crate::term::colors::all() {
-                                if ui.selectable_value(&mut settings.color_scheme, s.name.to_string(), s.name).changed() {
-                                    *changed = true;
-                                }
-                            }
-                        });
+                    ui.label("FinalShell 深色");
                     ui.end_row();
 
                     ui.label("终端字号:");

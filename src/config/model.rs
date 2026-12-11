@@ -290,6 +290,15 @@ pub struct Settings {
     /// 启动后自动连接的名称或 host（空 = 不自动连接）
     #[serde(default)]
     pub auto_connect: String,
+    /// 侧栏折叠的分组路径（持久化，跨重启保留）
+    #[serde(default)]
+    pub collapsed_groups: Vec<String>,
+    /// 侧栏「本地终端」是否折叠
+    #[serde(default = "default_true")]
+    pub local_group_collapsed: bool,
+    /// 整个连接侧栏是否收起为窄条
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 fn default_scheme() -> String {
@@ -338,6 +347,9 @@ impl Default for Settings {
             show_statusbar: true,
             download_dir: String::new(),
             auto_connect: String::new(),
+            collapsed_groups: Vec::new(),
+            local_group_collapsed: true,
+            sidebar_collapsed: false,
         }
     }
 }

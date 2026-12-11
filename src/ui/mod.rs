@@ -2,6 +2,7 @@ pub mod app;
 pub mod conn_editor;
 pub mod fonts;
 pub mod monitor_panel;
+pub mod proc_icon;
 pub mod settings_window;
 pub mod sftp_panel;
 pub mod sidebar;
