@@ -41,6 +41,8 @@ pub struct App {
     /// 当前主题（用于检测变化）
     pub current_theme: crate::config::AppTheme,
     pub current_ui_font: f32,
+    /// 启动自动连接已处理
+    pub auto_connect_done: bool,
 }
 
 impl App {
@@ -87,6 +89,7 @@ impl App {
             global_msg: String::new(),
             delete_conn_confirm: None,
             fonts_dirty: false,
+            auto_connect_done: false,
         }
     }
 
@@ -412,14 +415,14 @@ impl App {
                     ui.colored_label(theme::status_color(&s), s.label());
                 }
                 ui.separator();
-                if ui.small_button("▤ 文件").on_hover_text("SFTP 文件管理").clicked() {
+                if ui.small_button("▤ 文件").on_hover_text("SFTP 文件管理 (F2)").clicked() {
                     tab.sftp_open = !tab.sftp_open;
                     if tab.sftp_open {
                         sftp_panel::refresh_local(tab);
                         tab.sftp_refresh_pending = true;
                     }
                 }
-                if ui.small_button("▦ 监控").on_hover_text("服务器监控").clicked() {
+                if ui.small_button("▦ 监控").on_hover_text("服务器监控 (F3)").clicked() {
                     tab.monitor_open = !tab.monitor_open;
                 }
                 if ui.small_button("⎆ 重连").clicked() {
@@ -808,6 +811,23 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // 启动自动连接（设置 auto_connect 非空时，首帧后连接一次）
+        if !self.auto_connect_done {
+            self.auto_connect_done = true;
+            let target = self.store.settings.auto_connect.trim().to_string();
+            if !target.is_empty() {
+                let tl = target.to_lowercase();
+                let found = self.store.connections.iter()
+                    .find(|c| c.name == target || c.host == target)
+                    .or_else(|| self.store.connections.iter().find(|c| {
+                        c.name.to_lowercase().contains(&tl) || c.host.to_lowercase().contains(&tl)
+                    }))
+                    .cloned();
+                if let Some(profile) = found {
+                    self.open_ssh_tab(profile);
+                }
+            }
+        }
         // 主题/字号变化
         if self.current_theme != self.store.settings.theme {
             self.current_theme = self.store.settings.theme;
@@ -959,6 +979,8 @@ impl App {
         let mut new_conn = false;
         let mut close_tab = false;
         let mut next_tab = false;
+        let mut toggle_sftp = false;
+        let mut toggle_monitor = false;
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::T) {
                 new_conn = true;
@@ -969,7 +991,27 @@ impl App {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab) {
                 next_tab = true;
             }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::F2) {
+                toggle_sftp = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::F3) {
+                toggle_monitor = true;
+            }
         });
+        if toggle_sftp {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.sftp_open = !tab.sftp_open;
+                if tab.sftp_open {
+                    sftp_panel::refresh_local(tab);
+                    tab.sftp_refresh_pending = true;
+                }
+            }
+        }
+        if toggle_monitor {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.monitor_open = !tab.monitor_open;
+            }
+        }
         if new_conn {
             self.conn_editor = Some(ConnEditor::new(ConnectionProfile::default(), true, &self.vault));
         }

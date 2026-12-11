@@ -347,11 +347,11 @@ impl Tab {
                                 if monitor.is_none() {
                                     let collector = Arc::new(tokio::sync::Mutex::new(MonitorCollector::new(settings.monitor_history)));
                                     *monitor = Some(collector.clone());
-                                    if self.async_runtime.is_some() {
+                                    if let Some(rt) = &self.async_runtime {
                                         let stop = monitor_stop.clone();
                                         let sess = session.clone();
                                         let interval = settings.monitor_interval_secs;
-                                        let task = spawn_monitor(sess, collector, interval, stop);
+                                        let task = spawn_monitor(rt, sess, collector, interval, stop);
                                         *monitor_task = Some(task);
                                     }
                                 }

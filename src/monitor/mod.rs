@@ -442,14 +442,16 @@ fn parse_sections(text: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
-/// 启动后台监控任务
+/// 启动后台监控任务。
+/// 须传入运行时 Handle（UI 线程不在 tokio 上下文内，不能直接用 tokio::spawn）。
 pub fn spawn_monitor(
+    rt: &tokio::runtime::Handle,
     session: Arc<SessionHandle>,
     collector: Arc<tokio::sync::Mutex<MonitorCollector>>,
     interval_secs: u64,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    rt.spawn(async move {
         let mut tick = 0u64;
         loop {
             if stop.load(std::sync::atomic::Ordering::SeqCst) {

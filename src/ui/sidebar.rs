@@ -42,7 +42,20 @@ pub fn show(
         });
     });
 
-    ui.add(egui::TextEdit::singleline(filter).hint_text("搜索连接…").desired_width(ui.available_width()));
+    let filter_resp = ui.add(
+        egui::TextEdit::singleline(filter)
+            .hint_text("搜索连接…（回车连接首个匹配）")
+            .desired_width(ui.available_width()),
+    );
+    // 回车连接首个匹配项（键盘快捷路径）
+    if filter_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !filter.trim().is_empty() {
+        let fl = filter.to_lowercase();
+        if let Some(c) = connections.iter().find(|c| {
+            c.name.to_lowercase().contains(&fl) || c.host.to_lowercase().contains(&fl)
+        }) {
+            action = Some(SidebarAction::Connect(c.id.clone()));
+        }
+    }
     ui.separator();
 
     let filter_lc = filter.to_lowercase();
