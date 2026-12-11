@@ -33,6 +33,19 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // CLI: --dump-listeners <连接名或host>  采集网络监听表并打印（诊断用）
+    if let Some(pos) = args.iter().position(|a| a == "--dump-listeners") {
+        let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        let code = match dump_listeners_cli(target) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("[FAIL] {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
     // CLI: --test-connection <连接名或host[:port]> [--exec <命令>]  真实连接端到端测试后退出
     if let Some(pos) = args.iter().position(|a| a == "--test-connection") {
         let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
@@ -61,6 +74,74 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| Ok(Box::new(ui::App::new(cc)))),
     )
+}
+
+/// CLI 采集网络监听表：连接 → 两次 collect_listeners（差分速率）→ 打印表格。
+fn dump_listeners_cli(target: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let config_dir = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")).join("finalshell-rs");
+    let store = config::ConfigStore::load(config_dir.clone());
+    let vault = config::Vault::open(&config_dir)?;
+    let profile = store.connections.iter().find(|c| c.name == target)
+        .or_else(|| store.connections.iter().find(|c| c.name.contains(target)))
+        .or_else(|| store.connections.iter().find(|c| c.host == target))
+        .cloned()
+        .with_context(|| format!("未找到连接: {target}"))?;
+
+    let password = vault.decrypt_opt(&profile.password_enc);
+    let passphrase = vault.decrypt_opt(&profile.key_passphrase_enc);
+    let known = store.known_hosts.get(&format!("{}:{}", profile.host, profile.port)).cloned();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let session = Arc::new(ssh::spawn_session(profile.clone(), password, passphrase, known));
+    let (state_tx, state_rx) = std::sync::mpsc::channel::<ssh::SessionState>();
+    let sess = session.clone();
+    std::thread::spawn(move || {
+        while let Ok(ev) = sess.event_rx.recv() {
+            match ev {
+                ssh::SessionEvent::State(s) => { let _ = state_tx.send(s); }
+                ssh::SessionEvent::HostKeyVerify { reply, .. } => { let _ = reply.send(true); }
+                ssh::SessionEvent::Closed => break,
+                _ => {}
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ok = false;
+    while Instant::now() < deadline {
+        match state_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ssh::SessionState::Connected) => { ok = true; break; }
+            Ok(ssh::SessionState::Failed(e)) => anyhow::bail!("连接失败: {e}"),
+            _ => continue,
+        }
+    }
+    anyhow::ensure!(ok, "30 秒内未连接成功");
+    println!("[连接] {} ({}@{}:{})", profile.name, profile.username, profile.host, profile.port);
+
+    let mut collector = monitor::MonitorCollector::new(60);
+    rt.block_on(collector.collect_listeners(&session));
+    std::thread::sleep(Duration::from_secs(4));
+    rt.block_on(collector.collect_listeners(&session));
+    rt.block_on(collector.collect_processes(&session));
+
+    let rows = &collector.history.listeners;
+    println!("\n{:<7} {:<16} {:<16} {:<7} {:<6} {:<7} {:<10} {:<10}",
+        "PID", "名称", "监听IP", "端口", "IP数", "连接数", "上传", "下载");
+    for r in rows {
+        println!("{:<7} {:<16} {:<16} {:<7} {:<6} {:<7} {:<10} {:<10}",
+            r.pid, r.name, r.listen_ip, r.port, r.peer_ips, r.connections,
+            if r.tx_rate < 1.0 { "0".into() } else { sftp::human_size(r.tx_rate as u64) },
+            if r.rx_rate < 1.0 { "0".into() } else { sftp::human_size(r.rx_rate as u64) });
+    }
+    println!("\n共 {} 行监听", rows.len());
+    println!("进程列表 {} 个，前 5 个名称: {:?}",
+        collector.history.processes.len(),
+        collector.history.processes.iter().take(5).map(|p| (p.pid, &p.name)).collect::<Vec<_>>());
+    session.send(ssh::SessionCmd::Disconnect);
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
 }
 
 /// CLI 真实连接端到端测试：SSH 认证 → shell → exec → SFTP 读写 → 监控采集。

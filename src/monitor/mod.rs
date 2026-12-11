@@ -1,5 +1,8 @@
 //! 服务器监控：通过 SSH exec 采集 /proc 数据，计算 CPU/内存/网络/磁盘/进程。
 
+pub mod ipdb;
+pub mod net_listen;
+
 use crate::ssh::SessionHandle;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -44,6 +47,35 @@ pub struct ProcessInfo {
     pub mem: f64,
     pub rss: u64,
     pub command: String,
+    /// 可执行名（用于图标与「名称」列），由 command 推导
+    pub name: String,
+}
+
+/// 从完整命令行推导可执行名：去路径、去前导 '-'、解释器取脚本名。
+pub fn exe_name(command: &str) -> String {
+    let mut it = command.split_whitespace();
+    let Some(first) = it.next() else { return String::new() };
+    let first = first.trim_start_matches('-');
+    if first.starts_with('[') {
+        // 内核线程 [kthreadd]
+        return first.to_string();
+    }
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let base = base.trim_end_matches(':');
+    let lower = base.to_lowercase();
+    for p in ["python", "perl", "php", "ruby", "node"] {
+        if let Some(suffix) = lower.strip_prefix(p) {
+            if suffix.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if let Some(arg) = it.next() {
+                    if !arg.starts_with('-') {
+                        return arg.rsplit('/').next().unwrap_or(arg).to_string();
+                    }
+                }
+            }
+            break;
+        }
+    }
+    base.to_string()
 }
 
 /// 单个网络接口的速率与累计流量
@@ -81,6 +113,8 @@ pub struct MonitorHistory {
     pub processes: Vec<ProcessInfo>,
     pub disks: Vec<DiskInfo>,
     pub interfaces: Vec<NetInterface>,
+    /// 网络监听表（Java 版「网络」标签）
+    pub listeners: Vec<net_listen::ListenEntry>,
     pub hostname: String,
     pub os: String,
     pub kernel: String,
@@ -98,6 +132,7 @@ impl MonitorHistory {
             processes: Vec::new(),
             disks: Vec::new(),
             interfaces: Vec::new(),
+            listeners: Vec::new(),
             hostname: String::new(),
             os: String::new(),
             kernel: String::new(),
@@ -189,6 +224,12 @@ pub struct MonitorCollector {
     iface_addrs: std::collections::HashMap<String, String>,
     prev_disk: Option<(u64, u64)>,
     prev_time: Option<Instant>,
+    /// 上次每连接的 TCP 字节累计（用于监听表速率差分）
+    prev_conn_bytes: std::collections::HashMap<(u32, u16, String, u16), (u64, u64)>,
+    prev_listen_time: Option<Instant>,
+    /// socket inode → pid（仅无 ss/netstat 的回退路径需要，缓存复用）
+    inode_map: std::collections::HashMap<u64, u32>,
+    inode_map_tick: u64,
     pub history: MonitorHistory,
     info_loaded: bool,
 }
@@ -203,6 +244,10 @@ impl MonitorCollector {
             iface_addrs: std::collections::HashMap::new(),
             prev_disk: None,
             prev_time: None,
+            prev_conn_bytes: std::collections::HashMap::new(),
+            prev_listen_time: None,
+            inode_map: std::collections::HashMap::new(),
+            inode_map_tick: 0,
             history: MonitorHistory::new(capacity),
             info_loaded: false,
         }
@@ -427,6 +472,28 @@ impl MonitorCollector {
         }
     }
 
+    /// 采集网络监听表（监听套接字 + 连接数 + 每进程 TCP 速率）
+    pub async fn collect_listeners(&mut self, session: &Arc<SessionHandle>) {
+        let Ok(o) = session.exec_async(net_listen::LISTEN_SCRIPT, 12).await else { return };
+        let now = Instant::now();
+        let elapsed = self
+            .prev_listen_time
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+        // 回退路径（无 ss/netstat）才需要 inode→pid 映射，且每 6 次刷新一次
+        let needs_map = o.stdout.contains("\nP ");
+        if needs_map && (self.inode_map.is_empty() || self.inode_map_tick % 6 == 0) {
+            if let Ok(m) = session.exec_async(net_listen::FDMAP_SCRIPT, 20).await {
+                self.inode_map = net_listen::parse_inode_map(&m.stdout);
+            }
+        }
+        self.inode_map_tick = self.inode_map_tick.wrapping_add(1);
+        let snap = net_listen::parse_listen(&o.stdout, elapsed, &self.prev_conn_bytes, &self.inode_map);
+        self.prev_conn_bytes = snap.counters;
+        self.prev_listen_time = Some(now);
+        self.history.listeners = snap.rows;
+    }
+
     /// 采集磁盘分区
     pub async fn collect_disks(&mut self, session: &Arc<SessionHandle>) {
         if let Ok(o) = session.exec_async(DISK_SCRIPT, 8).await {
@@ -493,6 +560,7 @@ fn parse_processes(stdout: &str) -> Vec<ProcessInfo> {
             (it.next(), it.next(), it.next(), it.next(), it.next()) else { continue };
         let command = it.collect::<Vec<&str>>().join(" ");
         if command.is_empty() { continue; }
+        let name = exe_name(&command);
         procs.push(ProcessInfo {
             pid: pid.parse().unwrap_or(0),
             user: user.to_string(),
@@ -500,6 +568,7 @@ fn parse_processes(stdout: &str) -> Vec<ProcessInfo> {
             mem: mem.parse().unwrap_or(0.0),
             rss: rss.parse::<u64>().unwrap_or(0) * 1024,
             command,
+            name,
         });
     }
     procs
@@ -556,6 +625,10 @@ pub fn spawn_monitor(
                 if tick % 5 == 0 {
                     c.collect_processes(&session).await;
                     c.collect_disks(&session).await;
+                }
+                // 每 2 个周期采集一次网络监听表
+                if tick % 2 == 0 {
+                    c.collect_listeners(&session).await;
                 }
             }
             tick += 1;

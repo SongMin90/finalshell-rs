@@ -194,6 +194,18 @@ pub struct Tab {
     /// 进程排序列 0=PID 1=用户 2=CPU 3=内存 4=RSS 5=命令
     pub proc_sort_col: usize,
     pub proc_sort_asc: bool,
+    /// 网络监听表排序列 0=PID 1=名称 2=监听IP 3=端口 4=IP数 5=连接数 6=上传 7=下载
+    pub listen_sort_col: usize,
+    pub listen_sort_asc: bool,
+    /// 网络子页：0=监听 1=网卡
+    pub net_sub_tab: usize,
+    /// 选中的监听行 (pid, port)，选中后下方显示连接明细
+    pub listen_selected: Option<(u32, u16)>,
+    /// 连接明细排序列 0=位置 1=IP 2=端口 3=上传 4=下载
+    pub conn_sort_col: usize,
+    pub conn_sort_asc: bool,
+    /// 监听表占监控列表区的比例（其余给明细）
+    pub listen_split: f32,
     /// 双击查看的进程详情
     pub proc_detail: Option<ProcDetail>,
     /// 上次监控快照（try_lock 失败时复用，防闪烁）
@@ -218,6 +230,7 @@ pub struct MonitorSnapshot {
     pub processes: Vec<crate::monitor::ProcessInfo>,
     pub disks: Vec<crate::monitor::DiskInfo>,
     pub interfaces: Vec<crate::monitor::NetInterface>,
+    pub listeners: Vec<crate::monitor::net_listen::ListenEntry>,
     pub hostname: String,
     pub os: String,
     pub kernel: String,
@@ -308,6 +321,13 @@ impl Tab {
             sftp_height: 260.0,
             proc_sort_col: 2,
             proc_sort_asc: false,
+            listen_sort_col: 3,
+            listen_sort_asc: true,
+            net_sub_tab: 0,
+            listen_selected: None,
+            conn_sort_col: 2,
+            conn_sort_asc: true,
+            listen_split: 0.55,
             proc_detail: None,
             monitor_cache: None,
         }
@@ -351,6 +371,13 @@ impl Tab {
             sftp_height: 260.0,
             proc_sort_col: 2,
             proc_sort_asc: false,
+            listen_sort_col: 3,
+            listen_sort_asc: true,
+            net_sub_tab: 0,
+            listen_selected: None,
+            conn_sort_col: 2,
+            conn_sort_asc: true,
+            listen_split: 0.55,
             proc_detail: None,
             monitor_cache: None,
         })
