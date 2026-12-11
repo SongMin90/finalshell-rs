@@ -102,11 +102,24 @@ impl russh::server::Handler for TestHandler {
     }
 }
 
+/// 测试专用 ed25519 主机密钥（仅供本地回环集成测试启动 SSH 服务端使用）。
+/// 不是任何真实环境的凭据，公开在仓库中不影响安全。
+const TEST_HOST_KEY_OPENSSH: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACA+X+Vvo9vY3GhSvpD+aefMD10PtWFoTuk2D9bVXhcRYgAAALj84Vok/OFa
+JAAAAAtzc2gtZWQyNTUxOQAAACA+X+Vvo9vY3GhSvpD+aefMD10PtWFoTuk2D9bVXhcRYg
+AAAECZ5PExrb7XSe0+n73Hkpn7Nwxv9/8tnmq8gfwDbH+99T5f5W+j29jcaFK+kP5p58wP
+XQ+1YWhO6TYP1tVeFxFiAAAAMmZpbmFsc2hlbGwtcnMgdGVzdCBmaXh0dXJlIChub3QgYS
+ByZWFsIGNyZWRlbnRpYWwpAQID
+-----END OPENSSH PRIVATE KEY-----
+"#;
+
 /// 启动测试服务端，返回监听端口、主机密钥 blob（base64）与指纹。
 async fn start_server() -> (u16, String, String) {
-    // 加载现有 ed25519 密钥作主机密钥（无口令）
-    let key_path = dirs::home_dir().unwrap().join(".ssh").join("id_ed25519");
-    let host_key = russh::keys::load_secret_key(&key_path, None).expect("加载主机密钥");
+    // 用内嵌的测试密钥：不依赖开发者本机的 ~/.ssh，
+    // 否则在 CI 等没有该文件的机器上会 panic（OS error 3 NotFound）。
+    let host_key = russh::keys::PrivateKey::from_openssh(TEST_HOST_KEY_OPENSSH)
+        .expect("解析测试主机密钥");
     let blob = russh::keys::PublicKeyBase64::public_key_bytes(&host_key);
     use base64::Engine;
     let blob_b64 = base64::engine::general_purpose::STANDARD.encode(&blob);
