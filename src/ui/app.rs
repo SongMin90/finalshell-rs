@@ -66,6 +66,9 @@ impl App {
             .build()
             .expect("async runtime");
 
+        // 后台探测本地 shell（含 WSL），避免 UI 线程跑外部进程
+        crate::local_pty::warm_up_shells();
+
         Self {
             current_theme: store.settings.theme,
             current_ui_font: store.settings.ui_font_size,

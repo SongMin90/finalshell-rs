@@ -140,8 +140,12 @@ impl Drop for LocalPty {
     }
 }
 
-/// 检测可用的 shell 列表
-pub fn available_shells() -> Vec<(&'static str, &'static str)> {
+/// 探测结果缓存。探测须一次性完成——绝不能每帧执行外部进程
+/// （曾因每帧跑 `wsl.exe --status` 导致控制台窗口反复弹出并抢占前台焦点）。
+static SHELLS: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+
+/// 基础 shell 列表：仅做文件存在性判断，无外部进程，可安全每帧调用。
+fn base_shells() -> Vec<(&'static str, &'static str)> {
     let mut shells = Vec::new();
     #[cfg(windows)]
     {
@@ -152,10 +156,6 @@ pub fn available_shells() -> Vec<(&'static str, &'static str)> {
         }
         if std::path::Path::new(r"C:\Program Files\Git\bin\bash.exe").exists() {
             shells.push(("Git Bash", r"C:\Program Files\Git\bin\bash.exe -i -l"));
-        }
-        // WSL
-        if std::process::Command::new("wsl.exe").arg("--status").output().map(|o| o.status.success()).unwrap_or(false) {
-            shells.push(("WSL", "wsl.exe"));
         }
     }
     #[cfg(unix)]
@@ -169,4 +169,52 @@ pub fn available_shells() -> Vec<(&'static str, &'static str)> {
         }
     }
     shells
+}
+
+/// 完整探测（含 WSL）。可能耗时，只应在后台线程调用一次。
+fn detect_shells() -> Vec<(&'static str, &'static str)> {
+    let mut shells = base_shells();
+    #[cfg(windows)]
+    {
+        if wsl_available() {
+            shells.push(("WSL", "wsl.exe"));
+        }
+    }
+    shells
+}
+
+/// 静默检测 WSL：CREATE_NO_WINDOW 避免弹出控制台窗口。
+#[cfg(windows)]
+fn wsl_available() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let wsl = std::path::Path::new(r"C:\Windows\System32\wsl.exe");
+    if !wsl.exists() {
+        return false;
+    }
+    // -l -q 列出发行版；无发行版时退出码非 0
+    std::process::Command::new(wsl)
+        .args(["-l", "-q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+/// 启动时后台预热 shell 探测（不阻塞 UI 线程）。重复调用无副作用。
+pub fn warm_up_shells() {
+    if SHELLS.get().is_some() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _ = SHELLS.set(detect_shells());
+    });
+}
+
+/// 可用 shell 列表。非阻塞：探测未完成时先返回基础列表。
+pub fn available_shells() -> Vec<(&'static str, &'static str)> {
+    match SHELLS.get() {
+        Some(s) => s.clone(),
+        None => base_shells(),
+    }
 }
