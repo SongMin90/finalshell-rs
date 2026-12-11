@@ -1,0 +1,276 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! FinalShell-RS：Rust 实现的 FinalShell 风格 SSH 客户端。
+//! 功能：多标签 SSH 终端、SFTP 文件管理、服务器监控、端口转发、本地终端。
+
+mod config;
+mod local_pty;
+mod monitor;
+mod session_log;
+mod sftp;
+mod ssh;
+mod term;
+mod ui;
+
+fn main() -> eframe::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .format_timestamp_secs()
+        .init();
+
+    // CLI: --import-finalshell <conn目录>  导入 FinalShell 连接（解密密码）后退出
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--import-finalshell") {
+        let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("E:/finalshell/conn");
+        match import_finalshell_cli(dir) {
+            Ok(n) => {
+                println!("成功导入 {n} 个 FinalShell 连接");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("导入失败: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // CLI: --test-connection <连接名或host[:port]> [--exec <命令>]  真实连接端到端测试后退出
+    if let Some(pos) = args.iter().position(|a| a == "--test-connection") {
+        let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        let exec_cmd = args.iter().position(|a| a == "--exec").and_then(|p| args.get(p + 1)).cloned();
+        let code = match test_connection_cli(target, exec_cmd.as_deref()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("[FAIL] {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_title("FinalShell-RS")
+            .with_app_id("finalshell-rs"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "FinalShell-RS",
+        native_options,
+        Box::new(|cc| Ok(Box::new(ui::App::new(cc)))),
+    )
+}
+
+/// CLI 真实连接端到端测试：SSH 认证 → shell → exec → SFTP 读写 → 监控采集。
+/// exec_cmd 非空时只执行该命令并打印原始 stdout/stderr/exit_code（诊断用）。
+fn test_connection_cli(target: &str, exec_cmd: Option<&str>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let config_dir = dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("finalshell-rs");
+    let store = config::ConfigStore::load(config_dir.clone());
+    let vault = config::Vault::open(&config_dir)?;
+
+    // 选择连接：按名称精确/包含匹配，或 host[:port]
+    let profile = store.connections.iter().find(|c| c.name == target)
+        .or_else(|| store.connections.iter().find(|c| c.name.contains(target)))
+        .or_else(|| {
+            let (h, p) = match target.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().ok()),
+                None => (target, None),
+            };
+            store.connections.iter().find(|c| c.host == h && p.map(|p| c.port == p).unwrap_or(true))
+        })
+        .cloned()
+        .with_context(|| format!("未找到连接: {target}（共 {} 个）", store.connections.len()))?;
+
+    println!("[连接] {} -> {}@{}:{}", profile.name, profile.username, profile.host, profile.port);
+    let password = vault.decrypt_opt(&profile.password_enc);
+    let passphrase = vault.decrypt_opt(&profile.key_passphrase_enc);
+    let known_key = format!("{}:{}", profile.host, profile.port);
+    let known = store.known_hosts.get(&known_key).cloned();
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let session = Arc::new(ssh::spawn_session(profile.clone(), password, passphrase, known));
+
+    // 事件泵：后台线程持续接收，自动接受主机密钥（TOFU），记录输出
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (sftp_tx, sftp_rx) = std::sync::mpsc::channel::<Arc<russh_sftp::client::SftpSession>>();
+    let (state_tx, state_rx) = std::sync::mpsc::channel::<ssh::SessionState>();
+    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<(String, String, String, String)>();
+    let sess_for_pump = session.clone();
+    let pump = std::thread::spawn(move || {
+        while let Ok(ev) = sess_for_pump.event_rx.recv() {
+            match ev {
+                ssh::SessionEvent::Output(d) => { let _ = out_tx.send(d); }
+                ssh::SessionEvent::SftpReady(s) => { let _ = sftp_tx.send(s); }
+                ssh::SessionEvent::State(s) => { let _ = state_tx.send(s); }
+                ssh::SessionEvent::HostKeyVerify { info, reply, .. } => {
+                    println!("[主机密钥] {} {} (自动接受)", info.key_type, info.fingerprint);
+                    let _ = reply.send(true);
+                }
+                ssh::SessionEvent::HostKeyAccepted { host, key_type, key_blob, fingerprint } => {
+                    let _ = hk_tx.send((host, key_type, key_blob, fingerprint));
+                }
+                ssh::SessionEvent::AuthPrompt(p) => {
+                    eprintln!("[认证提示] {:?}: {}", p.kind, p.message);
+                    if let Some(reply) = p.reply { let _ = reply.send(ssh::AuthResponse::Cancel); }
+                }
+                ssh::SessionEvent::Closed => break,
+                _ => {}
+            }
+        }
+    });
+
+    // 1. 等待连接成功
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        match state_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ssh::SessionState::Connected) => { connected = true; break; }
+            Ok(ssh::SessionState::Failed(e)) => anyhow::bail!("连接失败: {e}"),
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    anyhow::ensure!(connected, "30 秒内未连接成功");
+    println!("[OK] SSH 认证成功，已连接");
+
+    // 诊断模式：只执行指定命令，打印原始结果
+    if let Some(cmd) = exec_cmd {
+        let outcome = rt.block_on(session.exec_async(cmd, 20))?;
+        println!("=== exit_code: {:?}", outcome.exit_code);
+        println!("=== stdout ({} bytes):", outcome.stdout.len());
+        print!("{}", outcome.stdout);
+        println!("=== stderr ({} bytes):", outcome.stderr.len());
+        print!("{}", outcome.stderr);
+        session.send(ssh::SessionCmd::Disconnect);
+        std::thread::sleep(Duration::from_millis(300));
+        return Ok(());
+    }
+
+    // 保存新主机密钥
+    if let Ok((host, key_type, key_blob, fingerprint)) = hk_rx.try_recv() {
+        let mut store2 = config::ConfigStore::load(config_dir.clone());
+        store2.known_hosts.insert(host, config::KnownHost {
+            key_type, key_blob, fingerprint,
+            added_at: chrono::Local::now().to_rfc3339(),
+        });
+        store2.save_known_hosts().ok();
+        println!("[OK] 主机密钥已保存到 known_hosts");
+    }
+
+    // 2. shell 输出 + 输入回显
+    std::thread::sleep(Duration::from_millis(800));
+    session.send(ssh::SessionCmd::Input(b"echo RS_SHELL_TEST_$((6*7))\r".into()));
+    let shell_deadline = Instant::now() + Duration::from_secs(10);
+    let mut shell_buf = Vec::new();
+    let mut shell_ok = false;
+    while Instant::now() < shell_deadline {
+        match out_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(d) => {
+                shell_buf.extend_from_slice(&d);
+                if String::from_utf8_lossy(&shell_buf).contains("RS_SHELL_TEST_42") { shell_ok = true; break; }
+            }
+            Err(_) => continue,
+        }
+    }
+    anyhow::ensure!(shell_ok, "shell 输入/输出验证失败，收到: {}", String::from_utf8_lossy(&shell_buf));
+    println!("[OK] 终端 shell 输入/输出正常（echo 计算结果 42 已回显）");
+
+    // 3. exec 命令
+    let outcome = rt.block_on(session.exec_async("uname -a && hostname && whoami", 15))?;
+    anyhow::ensure!(outcome.exit_code == Some(0), "exec 退出码异常: {:?} stderr={}", outcome.exit_code, outcome.stderr);
+    println!("[OK] exec 命令执行成功:");
+    for line in outcome.stdout.lines().take(4) { println!("     {line}"); }
+
+    // 4. SFTP：列目录 + 上传/下载/删除往返
+    session.send(ssh::SessionCmd::OpenSftp);
+    let sftp = sftp_rx.recv_timeout(Duration::from_secs(20)).context("SFTP 子系统 20 秒内未就绪")?;
+    println!("[OK] SFTP 子系统已打开");
+    let home = rt.block_on(sftp::remote_home(&sftp));
+    let entries = rt.block_on(sftp::list_remote(&sftp, &home, true))?;
+    println!("[OK] SFTP 列目录 {home}: {} 个条目", entries.len());
+    for e in entries.iter().take(5) {
+        println!("     {} {} {}", if e.is_dir { "d" } else { "-" }, e.size_human(), e.name);
+    }
+
+    // 传输往返测试
+    let test_content = format!("FinalShell-RS transfer test {}\n", chrono::Local::now().to_rfc3339());
+    let remote_test = format!("{}/.rs_transfer_test.txt", home.trim_end_matches('/'));
+    rt.block_on(sftp::write_remote_file(&sftp, &remote_test, test_content.as_bytes()))?;
+    let readback = rt.block_on(sftp::read_remote_file(&sftp, &remote_test, 1024))?;
+    anyhow::ensure!(readback == test_content.as_bytes(), "SFTP 读写内容不一致");
+    rt.block_on(sftp::remove_remote(&sftp, &remote_test, false))?;
+    println!("[OK] SFTP 上传→下载→校验→删除 往返测试通过");
+
+    // 5. 监控采集（两次采样计算 CPU 差分）
+    let session_arc = session.clone();
+    let mut collector = monitor::MonitorCollector::new(120);
+    let ok1 = rt.block_on(collector.collect(&session_arc));
+    std::thread::sleep(Duration::from_secs(2));
+    let ok2 = rt.block_on(collector.collect(&session_arc));
+    rt.block_on(collector.collect_processes(&session_arc));
+    rt.block_on(collector.collect_disks(&session_arc));
+    anyhow::ensure!(ok1 && ok2, "监控采集失败: {:?}", collector.history.last_error);
+    let h = &collector.history;
+    println!("[OK] 监控采集成功:");
+    println!("     主机: {} | 系统: {} | 内核: {}", h.hostname, h.os, h.kernel);
+    println!("     CPU: {} 核 {:.1}% | 内存: {:.1}% ({}/{})",
+        h.cpu_cores_count,
+        h.latest().map(|s| s.cpu).unwrap_or(0.0),
+        h.latest().map(|s| s.mem).unwrap_or(0.0),
+        sftp::human_size(h.latest().map(|s| s.mem_used).unwrap_or(0)),
+        sftp::human_size(h.latest().map(|s| s.mem_total).unwrap_or(0)));
+    if let Some(s) = h.latest() {
+        println!("     负载: {:.2}/{:.2}/{:.2} | 进程: {} | TCP: {} | 运行: {:.0} 天",
+            s.load1, s.load5, s.load15, s.proc_count, s.tcp_count, s.uptime / 86400.0);
+        println!("     网络: ↓{}/s ↑{}/s | 磁盘IO: 读{}/s 写{}/s",
+            sftp::human_size(s.net_rx as u64), sftp::human_size(s.net_tx as u64),
+            sftp::human_size(s.disk_read as u64), sftp::human_size(s.disk_write as u64));
+    }
+    println!("     进程列表: {} 个 | 磁盘分区: {} 个", h.processes.len(), h.disks.len());
+    for p in h.processes.iter().take(3) {
+        println!("     PID {} {} CPU {:.1}% MEM {:.1}% {}", p.pid, p.user, p.cpu, p.mem, p.command.chars().take(40).collect::<String>());
+    }
+
+    // 6. 断开
+    session.send(ssh::SessionCmd::Disconnect);
+    std::thread::sleep(Duration::from_millis(500));
+    println!("[OK] 已断开连接");
+    println!("\n=== 全部测试通过：{} ===", profile.name);
+    drop(pump);
+    Ok(())
+}
+
+/// CLI 导入 FinalShell 连接：解密密码 → Vault 加密 → 合并写入 connections.json。
+fn import_finalshell_cli(conn_dir: &str) -> anyhow::Result<usize> {
+    let config_dir = dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("finalshell-rs");
+    std::fs::create_dir_all(&config_dir)?;
+    let mut store = config::ConfigStore::load(config_dir.clone());
+    let vault = config::Vault::open(&config_dir)?;
+
+    let imported = config::finalshell_import::import_from_finalshell(std::path::Path::new(conn_dir), &vault)?;
+    let mut added = 0;
+    let mut updated = 0;
+    for c in imported {
+        if let Some(existing) = store.find_mut(&c.id) {
+            *existing = c;
+            updated += 1;
+        } else {
+            store.connections.push(c);
+            added += 1;
+        }
+    }
+    store.save_connections()?;
+    println!("配置目录: {}", config_dir.display());
+    println!("新增 {added} 个，更新 {updated} 个，当前共 {} 个连接", store.connections.len());
+    Ok(added + updated)
+}

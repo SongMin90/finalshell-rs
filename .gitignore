@@ -1,0 +1,8 @@
+/target
+*.class
+*.bmp
+*.log
+*.pid
+decoded.tsv
+ui_final.png
+.workbuddy/

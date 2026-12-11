@@ -1,0 +1,478 @@
+//! SFTP 双栏文件管理面板 UI。
+
+use crate::sftp::{self, FileEntry};
+use crate::ui::tab::{EditingFile, Tab, TabKind};
+use egui::{Color32, RichText, ScrollArea, Sense, Ui};
+use std::path::PathBuf;
+
+/// 渲染 SFTP 面板（底部）。返回需要异步执行的操作。
+pub fn show(ui: &mut Ui, tab: &mut Tab, confirm_delete: bool) {
+    let sftp = match &tab.kind {
+        TabKind::Ssh { sftp: Some(s), .. } => s.clone(),
+        TabKind::Ssh { sftp_error: Some(e), .. } => {
+            ui.colored_label(Color32::from_rgb(0xf1, 0x4c, 0x4c), format!("SFTP 不可用: {e}"));
+            if ui.button("重试").clicked() {
+                if let TabKind::Ssh { session, .. } = &tab.kind {
+                    session.send(crate::ssh::SessionCmd::OpenSftp);
+                }
+            }
+            return;
+        }
+        _ => {
+            ui.label("SFTP 未就绪…");
+            return;
+        }
+    };
+
+    // 接收 home 路径
+    if let Some(rx) = &tab.pending_home {
+        if let Ok(home) = rx.try_recv() {
+            tab.sftp.remote_path = home;
+            tab.sftp_refresh_pending = true;
+            tab.pending_home = None;
+        }
+    }
+
+    // 工具栏
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("▤ SFTP").strong());
+        ui.separator();
+        if ui.button("⟳ 刷新").clicked() {
+            tab.sftp_refresh_pending = true;
+            refresh_local(tab);
+        }
+        ui.checkbox(&mut tab.sftp.show_hidden, "隐藏文件");
+        ui.separator();
+        if ui.button("⬆ 上传").clicked() {
+            upload_selected(ui, tab, &sftp);
+        }
+        if ui.button("⬇ 下载").clicked() {
+            download_selected(tab, &sftp);
+        }
+        ui.separator();
+        if ui.button("＋ 新建目录").clicked() {
+            mkdir_dialog(tab, &sftp);
+        }
+        if ui.button("✎ 重命名").clicked() {
+            rename_dialog(tab, &sftp);
+        }
+        if ui.button("⌫ 删除").clicked() {
+            delete_selected(tab, &sftp, confirm_delete);
+        }
+        if ui.button("⚿ 权限").clicked() {
+            chmod_dialog(tab, &sftp);
+        }
+        ui.separator();
+        if ui.button("✎ 编辑").clicked() {
+            edit_selected(tab, &sftp);
+        }
+        // 传输队列摘要
+        if let Some(tm) = &tab.transfers {
+            let active = tm.active_count();
+            if active > 0 {
+                ui.separator();
+                ui.label(RichText::new(format!("传输中: {active}")).color(Color32::from_rgb(0xe5, 0xc0, 0x7b)));
+                if ui.small_button("清空已完成").clicked() {
+                    tm.clear_finished();
+                }
+            }
+        }
+    });
+    ui.separator();
+
+    // 双栏
+    let avail_h = ui.available_height();
+    ui.horizontal_top(|ui| {
+        let half_w = (ui.available_width() - 8.0) / 2.0;
+        ui.allocate_ui_with_layout(egui::vec2(half_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            remote_pane(ui, tab, &sftp);
+        });
+        ui.separator();
+        ui.allocate_ui_with_layout(egui::vec2(half_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            local_pane(ui, tab);
+        });
+    });
+
+    // 传输队列详情
+    if let Some(tm) = &tab.transfers {
+        let tasks = tm.tasks.lock().unwrap().clone();
+        if !tasks.is_empty() {
+            ui.separator();
+            ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                for t in tasks.iter().rev().take(20) {
+                    ui.horizontal(|ui| {
+                        let dir = match t.direction {
+                            crate::sftp::transfer::TransferDirection::Upload => "⬆",
+                            crate::sftp::transfer::TransferDirection::Download => "⬇",
+                        };
+                        ui.label(dir);
+                        ui.label(&t.name);
+                        let status = t.status();
+                        match status {
+                            crate::sftp::transfer::TransferStatus::Running => {
+                                ui.add(egui::ProgressBar::new(t.progress()).desired_width(120.0));
+                                ui.label(t.speed_human());
+                                if ui.small_button("取消").clicked() {
+                                    tm.cancel(t.id);
+                                }
+                            }
+                            crate::sftp::transfer::TransferStatus::Done => {
+                                ui.colored_label(Color32::from_rgb(0x23, 0xd1, 0x8b), "完成");
+                            }
+                            crate::sftp::transfer::TransferStatus::Failed => {
+                                ui.colored_label(Color32::from_rgb(0xf1, 0x4c, 0x4c), t.error().unwrap_or_else(|| "失败".into()));
+                            }
+                            crate::sftp::transfer::TransferStatus::Cancelled => {
+                                ui.colored_label(Color32::GRAY, "已取消");
+                            }
+                            crate::sftp::transfer::TransferStatus::Pending => {
+                                ui.label("等待");
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+fn remote_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("远程").strong().color(Color32::from_rgb(0x3b, 0x8e, 0xea)));
+        if tab.sftp.editing_remote_path.is_some() {
+            let mut edit = tab.sftp.editing_remote_path.clone().unwrap();
+            let resp = ui.add(egui::TextEdit::singleline(&mut edit).desired_width(250.0));
+            let confirm = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui.small_button("✓").clicked();
+            if confirm {
+                tab.sftp.remote_path = edit;
+                tab.sftp.editing_remote_path = None;
+                tab.sftp_refresh_pending = true;
+            } else {
+                tab.sftp.editing_remote_path = Some(edit);
+            }
+        } else {
+            let path_label = ui.add(egui::Label::new(RichText::new(&tab.sftp.remote_path).monospace()).sense(Sense::click()));
+            if path_label.clicked() {
+                tab.sftp.editing_remote_path = Some(tab.sftp.remote_path.clone());
+            }
+            path_label.on_hover_text("点击编辑路径");
+        }
+        if ui.small_button("⌂").on_hover_text("主目录").clicked() {
+            let sftp2 = sftp.clone();
+            if let Some(rt) = &tab.async_runtime {
+                let (tx, rx) = std::sync::mpsc::channel();
+                rt.spawn(async move {
+                    let home = sftp::remote_home(&sftp2).await;
+                    let _ = tx.send(home);
+                });
+                tab.pending_home = Some(rx);
+            }
+        }
+        if ui.small_button("⬆").on_hover_text("上级目录").clicked() {
+            tab.sftp.remote_path = sftp::normalize_remote(&tab.sftp.remote_path, "..");
+            tab.sftp_refresh_pending = true;
+        }
+    });
+
+    if tab.sftp.remote_loading {
+        ui.spinner();
+        ui.label("加载中…");
+        return;
+    }
+    if let Some(e) = &tab.sftp.remote_error {
+        ui.colored_label(Color32::from_rgb(0xf1, 0x4c, 0x4c), e);
+    }
+
+    // 表头
+    ui.horizontal(|ui| {
+        ui.add_sized([200.0, 18.0], egui::Label::new(RichText::new("名称").strong()));
+        ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new("大小").strong()));
+        ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new("权限").strong()));
+        ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new("修改时间").strong()));
+    });
+    ui.separator();
+
+    let entries = tab.sftp.remote_entries.clone();
+    let selected = tab.sftp.remote_selected.clone();
+    ScrollArea::vertical().id_salt("remote_files").show(ui, |ui| {
+        // ".." 项
+        let up_resp = ui.add(egui::Label::new(RichText::new("▤ ..").monospace()).sense(Sense::click()));
+        if up_resp.double_clicked() {
+            tab.sftp.remote_path = sftp::normalize_remote(&tab.sftp.remote_path, "..");
+            tab.sftp_refresh_pending = true;
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            let is_sel = selected.contains(&i);
+            let icon = if entry.is_dir { "▤" } else if entry.is_symlink { "⊙" } else { "▫" };
+            let text = format!("{icon} {}", entry.name);
+            let mut rt = RichText::new(text).monospace();
+            if entry.is_dir {
+                rt = rt.color(Color32::from_rgb(0x3b, 0x8e, 0xea));
+            }
+            let resp = ui.horizontal(|ui| {
+                let label = ui.add_sized([200.0, 18.0], egui::Label::new(rt).sense(Sense::click()).truncate());
+                ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(entry.size_human()).monospace().small()));
+                ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new(entry.perm_string()).monospace().small()));
+                ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(entry.mtime_string()).monospace().small()));
+                label
+            }).inner;
+
+            if is_sel {
+                ui.painter().rect_filled(resp.rect.expand(1.0), 2.0, ui.visuals().selection.bg_fill);
+            }
+            if resp.clicked() {
+                if ui.input(|i| i.modifiers.ctrl) {
+                    if is_sel {
+                        tab.sftp.remote_selected.retain(|&x| x != i);
+                    } else {
+                        tab.sftp.remote_selected.push(i);
+                    }
+                } else if ui.input(|i| i.modifiers.shift) {
+                    if let Some(&last) = tab.sftp.remote_selected.last() {
+                        let (a, b) = (last.min(i), last.max(i));
+                        tab.sftp.remote_selected = (a..=b).collect();
+                    } else {
+                        tab.sftp.remote_selected = vec![i];
+                    }
+                } else {
+                    tab.sftp.remote_selected = vec![i];
+                }
+            }
+            if resp.double_clicked() {
+                if entry.is_dir {
+                    tab.sftp.remote_path = entry.path.clone();
+                    tab.sftp_refresh_pending = true;
+                    tab.sftp.remote_selected.clear();
+                } else {
+                    // 双击文件 → 编辑
+                    start_edit(tab, sftp, entry);
+                }
+            }
+            resp.on_hover_text(&entry.path);
+        }
+    });
+}
+
+fn local_pane(ui: &mut Ui, tab: &mut Tab) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("本地").strong().color(Color32::from_rgb(0x23, 0xd1, 0x8b)));
+        if tab.sftp.editing_local_path.is_some() {
+            let mut edit = tab.sftp.editing_local_path.clone().unwrap();
+            let resp = ui.add(egui::TextEdit::singleline(&mut edit).desired_width(250.0));
+            let confirm = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui.small_button("✓").clicked();
+            if confirm {
+                tab.sftp.local_path = edit;
+                tab.sftp.editing_local_path = None;
+                refresh_local(tab);
+            } else {
+                tab.sftp.editing_local_path = Some(edit);
+            }
+        } else {
+            let path_label = ui.add(egui::Label::new(RichText::new(&tab.sftp.local_path).monospace()).sense(Sense::click()));
+            if path_label.clicked() {
+                tab.sftp.editing_local_path = Some(tab.sftp.local_path.clone());
+            }
+        }
+        if ui.small_button("⌂").on_hover_text("主目录").clicked() {
+            tab.sftp.local_path = dirs::home_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| ".".into());
+            refresh_local(tab);
+        }
+        if ui.small_button("⬆").on_hover_text("上级目录").clicked() {
+            let p = PathBuf::from(&tab.sftp.local_path);
+            if let Some(parent) = p.parent() {
+                tab.sftp.local_path = parent.to_string_lossy().into_owned();
+                refresh_local(tab);
+            }
+        }
+        if ui.small_button("▤").on_hover_text("浏览…").clicked() {
+            if let Some(dir) = rfd::FileDialog::new().set_directory(&tab.sftp.local_path).pick_folder() {
+                tab.sftp.local_path = dir.to_string_lossy().into_owned();
+                refresh_local(tab);
+            }
+        }
+    });
+
+    if let Some(e) = &tab.sftp.local_error {
+        ui.colored_label(Color32::from_rgb(0xf1, 0x4c, 0x4c), e);
+    }
+
+    ui.horizontal(|ui| {
+        ui.add_sized([200.0, 18.0], egui::Label::new(RichText::new("名称").strong()));
+        ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new("大小").strong()));
+        ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new("修改时间").strong()));
+    });
+    ui.separator();
+
+    let entries = tab.sftp.local_entries.clone();
+    let selected = tab.sftp.local_selected.clone();
+    ScrollArea::vertical().id_salt("local_files").show(ui, |ui| {
+        for (i, entry) in entries.iter().enumerate() {
+            let is_sel = selected.contains(&i);
+            let icon = if entry.is_dir { "▤" } else { "▫" };
+            let text = format!("{icon} {}", entry.name);
+            let mut rt = RichText::new(text).monospace();
+            if entry.is_dir {
+                rt = rt.color(Color32::from_rgb(0x23, 0xd1, 0x8b));
+            }
+            let resp = ui.horizontal(|ui| {
+                let label = ui.add_sized([200.0, 18.0], egui::Label::new(rt).sense(Sense::click()).truncate());
+                ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(entry.size_human()).monospace().small()));
+                ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(entry.mtime_string()).monospace().small()));
+                label
+            }).inner;
+            if is_sel {
+                ui.painter().rect_filled(resp.rect.expand(1.0), 2.0, ui.visuals().selection.bg_fill);
+            }
+            if resp.clicked() {
+                if ui.input(|i| i.modifiers.ctrl) {
+                    if is_sel { tab.sftp.local_selected.retain(|&x| x != i); } else { tab.sftp.local_selected.push(i); }
+                } else {
+                    tab.sftp.local_selected = vec![i];
+                }
+            }
+            if resp.double_clicked() && entry.is_dir {
+                tab.sftp.local_path = entry.path.clone();
+                refresh_local(tab);
+                tab.sftp.local_selected.clear();
+            }
+            resp.on_hover_text(&entry.path);
+        }
+    });
+}
+
+pub fn refresh_local(tab: &mut Tab) {
+    match sftp::list_local(&PathBuf::from(&tab.sftp.local_path), tab.sftp.show_hidden) {
+        Ok(entries) => {
+            tab.sftp.local_entries = entries;
+            tab.sftp.local_error = None;
+        }
+        Err(e) => {
+            tab.sftp.local_error = Some(format!("{e:#}"));
+            tab.sftp.local_entries.clear();
+        }
+    }
+    tab.sftp.local_selected.clear();
+}
+
+/// 异步刷新远程目录
+pub fn refresh_remote_async(tab: &mut Tab) {
+    let sftp = match &tab.kind {
+        TabKind::Ssh { sftp: Some(s), .. } => s.clone(),
+        _ => return,
+    };
+    let Some(rt) = &tab.async_runtime else { return };
+    let path = tab.sftp.remote_path.clone();
+    let show_hidden = tab.sftp.show_hidden;
+    tab.sftp.remote_loading = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.spawn(async move {
+        let result = sftp::list_remote(&sftp, &path, show_hidden).await;
+        let _ = tx.send(result);
+    });
+    tab.pending_remote_list = Some(rx);
+}
+
+fn upload_selected(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    let files = rfd::FileDialog::new().set_directory(&tab.sftp.local_path).pick_files();
+    let Some(files) = files else { return };
+    let Some(tm) = &tab.transfers else { return };
+    let remote_dir = tab.sftp.remote_path.clone();
+    for f in files {
+        let name = f.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+        let remote_path = sftp::normalize_remote(&remote_dir, &name);
+        let total = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+        tm.upload(sftp.clone(), f, remote_path, total);
+    }
+    let _ = ui;
+}
+
+fn download_selected(tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    let Some(tm) = &tab.transfers else { return };
+    let entries = tab.sftp.remote_entries.clone();
+    let selected = tab.sftp.remote_selected.clone();
+    let local_dir = PathBuf::from(&tab.sftp.local_path);
+    for i in selected {
+        if let Some(e) = entries.get(i) {
+            if e.is_dir {
+                continue; // 目录下载暂不支持递归（可后续扩展）
+            }
+            let local_path = local_dir.join(&e.name);
+            tm.download(sftp.clone(), e.path.clone(), local_path, e.size);
+        }
+    }
+}
+
+fn mkdir_dialog(tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    tab.dialog = Some(crate::ui::tab::Dialog::Mkdir { name: String::new() });
+    let _ = sftp;
+}
+
+fn rename_dialog(tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    let Some(&i) = tab.sftp.remote_selected.first() else { return };
+    let Some(e) = tab.sftp.remote_entries.get(i) else { return };
+    tab.dialog = Some(crate::ui::tab::Dialog::Rename { path: e.path.clone(), new_name: e.name.clone() });
+    let _ = sftp;
+}
+
+fn delete_selected(tab: &mut Tab, sftp: &crate::sftp::SftpRef, confirm: bool) {
+    let selected = tab.sftp.remote_selected.clone();
+    if selected.is_empty() {
+        return;
+    }
+    let entries: Vec<FileEntry> = selected.iter().filter_map(|&i| tab.sftp.remote_entries.get(i).cloned()).collect();
+    if confirm {
+        tab.dialog = Some(crate::ui::tab::Dialog::Delete { entries });
+    } else {
+        do_delete(tab, sftp, entries);
+    }
+}
+
+pub fn do_delete(tab: &mut Tab, sftp: &crate::sftp::SftpRef, entries: Vec<FileEntry>) {
+    let Some(rt) = &tab.async_runtime else { return };
+    let sftp = sftp.clone();
+    rt.spawn(async move {
+        for e in entries {
+            let _ = sftp::remove_remote(&sftp, &e.path, e.is_dir).await;
+        }
+    });
+    tab.sftp_refresh_pending = true;
+    tab.sftp.remote_selected.clear();
+}
+
+fn chmod_dialog(tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    let Some(&i) = tab.sftp.remote_selected.first() else { return };
+    let Some(e) = tab.sftp.remote_entries.get(i) else { return };
+    let mode = e.permissions.map(|p| p & 0o777).unwrap_or(0o644);
+    tab.dialog = Some(crate::ui::tab::Dialog::Chmod { path: e.path.clone(), mode: format!("{:o}", mode) });
+    let _ = sftp;
+}
+
+fn edit_selected(tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
+    let Some(&i) = tab.sftp.remote_selected.first() else { return };
+    let Some(e) = tab.sftp.remote_entries.get(i).cloned() else { return };
+    if e.is_dir {
+        return;
+    }
+    start_edit(tab, sftp, &e);
+}
+
+fn start_edit(tab: &mut Tab, sftp: &crate::sftp::SftpRef, entry: &FileEntry) {
+    let Some(rt) = &tab.async_runtime else { return };
+    let path = entry.path.clone();
+    let sftp = sftp.clone();
+    tab.editing_file = Some(EditingFile {
+        path: path.clone(),
+        content: String::new(),
+        original: String::new(),
+        loading: true,
+        saving: false,
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.spawn(async move {
+        let result = sftp::read_remote_file(&sftp, &path, 2 * 1024 * 1024).await;
+        let _ = tx.send(result);
+    });
+    tab.pending_edit_load = Some(rx);
+}

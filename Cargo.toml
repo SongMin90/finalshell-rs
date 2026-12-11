@@ -1,0 +1,69 @@
+[package]
+name = "finalshell-rs"
+version = "1.0.0"
+edition = "2021"
+description = "FinalShell 风格的 SSH 客户端 / SFTP 文件管理 / 服务器监控（Rust 实现）"
+authors = ["songm"]
+
+[[bin]]
+name = "finalshell-rs"
+path = "src/main.rs"
+
+[dependencies]
+# GUI
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "persistence"] }
+egui = "0.38"
+egui_plot = "0.39"
+rfd = { version = "0.18", default-features = false }
+open = "5"
+arboard = { version = "3", default-features = false }
+
+# 终端仿真
+alacritty_terminal = "0.26"
+vte = "0.15"
+
+# SSH / SFTP
+russh = "0.66.1"
+russh-sftp = "4.0.0"
+portable-pty = "0.9"
+
+# 异步
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+crossbeam-channel = "0.5"
+bytes = "1"
+
+# 序列化 / 存储
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 本地凭据加密
+aes-gcm = "0.10"
+des = "0.9"
+md5 = "0.8"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+hmac = "0.12"
+rand = "0.8"
+base64 = "0.22"
+
+# 工具
+encoding_rs = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+walkdir = "2"
+regex = "1"
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev]
+opt-level = 1
