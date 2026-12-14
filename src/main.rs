@@ -33,6 +33,19 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // CLI: --dump-monitor <连接名或host>  采集监控指标并打印（诊断用）
+    if let Some(pos) = args.iter().position(|a| a == "--dump-monitor") {
+        let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        let code = match dump_monitor_cli(target) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("[FAIL] {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
     // CLI: --dump-listeners <连接名或host>  采集网络监听表并打印（诊断用）
     if let Some(pos) = args.iter().position(|a| a == "--dump-listeners") {
         let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
@@ -93,8 +106,7 @@ fn app_icon() -> egui::IconData {
 }
 
 /// CLI 采集网络监听表：连接 → 两次 collect_listeners（差分速率）→ 打印表格。
-fn dump_listeners_cli(target: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
+fn dump_listeners_cli(target: &str) -> anyhow::Result<()> {    use anyhow::Context;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -155,6 +167,123 @@ fn dump_listeners_cli(target: &str) -> anyhow::Result<()> {
     println!("进程列表 {} 个，前 5 个名称: {:?}",
         collector.history.processes.len(),
         collector.history.processes.iter().take(5).map(|p| (p.pid, &p.name)).collect::<Vec<_>>());
+    session.send(ssh::SessionCmd::Disconnect);
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+/// CLI 监控诊断：连接 → 探测 OS → 两次采样 → 打印指标与进程/磁盘/监听表。
+fn dump_monitor_cli(target: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let config_dir = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")).join("finalshell-rs");
+    let store = config::ConfigStore::load(config_dir.clone());
+    let vault = config::Vault::open(&config_dir)?;
+    let profile = store.connections.iter().find(|c| c.name == target)
+        .or_else(|| store.connections.iter().find(|c| c.name.contains(target)))
+        .or_else(|| store.connections.iter().find(|c| c.host == target))
+        .cloned()
+        .with_context(|| format!("未找到连接: {target}"))?;
+
+    let password = vault.decrypt_opt(&profile.password_enc);
+    let passphrase = vault.decrypt_opt(&profile.key_passphrase_enc);
+    let known = store.known_hosts.get(&format!("{}:{}", profile.host, profile.port)).cloned();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let session = Arc::new(ssh::spawn_session(profile.clone(), password, passphrase, known));
+    let (state_tx, state_rx) = std::sync::mpsc::channel::<ssh::SessionState>();
+    let sess = session.clone();
+    std::thread::spawn(move || {
+        while let Ok(ev) = sess.event_rx.recv() {
+            match ev {
+                ssh::SessionEvent::State(s) => { let _ = state_tx.send(s); }
+                ssh::SessionEvent::HostKeyVerify { reply, .. } => { let _ = reply.send(true); }
+                ssh::SessionEvent::Closed => break,
+                _ => {}
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ok = false;
+    while Instant::now() < deadline {
+        match state_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ssh::SessionState::Connected) => { ok = true; break; }
+            Ok(ssh::SessionState::Failed(e)) => anyhow::bail!("连接失败: {e}"),
+            _ => continue,
+        }
+    }
+    anyhow::ensure!(ok, "30 秒内未连接成功");
+    println!("[连接] {} ({}@{}:{})", profile.name, profile.username, profile.host, profile.port);
+
+    let mut c = monitor::MonitorCollector::new(60);
+    let t0 = Instant::now();
+    let ok1 = rt.block_on(c.collect(&session));
+    println!("[采样1] {} 耗时 {:?}", if ok1 { "OK" } else { "FAIL" }, t0.elapsed());
+    println!("  OS 类别: {:?}", c.os_kind());
+    if let Some(e) = &c.history.last_error {
+        println!("  错误: {e}");
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let t1 = Instant::now();
+    let ok2 = rt.block_on(c.collect(&session));
+    println!("[采样2] {} 耗时 {:?}", if ok2 { "OK" } else { "FAIL" }, t1.elapsed());
+
+    rt.block_on(c.collect_processes(&session));
+    rt.block_on(c.collect_disks(&session));
+    rt.block_on(c.collect_listeners(&session));
+
+    let h = &c.history;
+    println!("\n── 静态信息 ──");
+    println!("  主机: {}", h.hostname);
+    println!("  系统: {}", h.os);
+    println!("  内核: {}", h.kernel);
+    println!("  CPU : {} ({} 核)", h.cpu_model, h.cpu_cores_count);
+
+    match h.latest() {
+        Some(s) => {
+            println!("\n── 最新采样 ──");
+            println!("  CPU {:.1}% | 内存 {:.1}% ({}/{})",
+                s.cpu, s.mem,
+                sftp::human_size(s.mem_used), sftp::human_size(s.mem_total));
+            println!("  网络 ↓{}/s ↑{}/s", sftp::human_size(s.net_rx as u64), sftp::human_size(s.net_tx as u64));
+            println!("  磁盘 读{}/s 写{}/s", sftp::human_size(s.disk_read as u64), sftp::human_size(s.disk_write as u64));
+            println!("  负载 {:.2}/{:.2}/{:.2} | 进程 {} | TCP {} | 运行 {:.1} 天",
+                s.load1, s.load5, s.load15, s.proc_count, s.tcp_count, s.uptime / 86400.0);
+        }
+        None => println!("\n无采样数据"),
+    }
+
+    println!("\n── 网卡 ({}) ──", h.interfaces.len());
+    for i in &h.interfaces {
+        println!("  {:<40} {} ↓{}/s ↑{}/s 累计 ↓{} ↑{}",
+            i.name.chars().take(40).collect::<String>(), i.addr,
+            sftp::human_size(i.rx_rate as u64), sftp::human_size(i.tx_rate as u64),
+            sftp::human_size(i.rx_total), sftp::human_size(i.tx_total));
+    }
+
+    println!("\n── 磁盘 ({}) ──", h.disks.len());
+    for d in &h.disks {
+        println!("  {:<6} {:<8} 总 {} 已用 {} ({:.1}%) 可用 {}",
+            d.mount, d.filesystem, sftp::human_size(d.total),
+            sftp::human_size(d.used), d.percent, sftp::human_size(d.avail));
+    }
+
+    println!("\n── 进程 ({}) 前 10 ──", h.processes.len());
+    for p in h.processes.iter().take(10) {
+        println!("  {:>6} {:<22} CPU {:>5.1}% MEM {:>5.1}% {}",
+            p.pid, p.name.chars().take(22).collect::<String>(), p.cpu, p.mem, sftp::human_size(p.rss));
+    }
+
+    println!("\n── 监听 ({}) 前 12 ──", h.listeners.len());
+    println!("  {:<7} {:<18} {:<16} {:<6} {:<5} {:<5}", "PID", "名称", "监听IP", "端口", "IP数", "连接");
+    for r in h.listeners.iter().take(12) {
+        println!("  {:<7} {:<18} {:<16} {:<6} {:<5} {:<5}",
+            r.pid, r.name.chars().take(18).collect::<String>(), r.listen_ip,
+            if r.port > 0 { r.port.to_string() } else { "-".into() },
+            r.peer_ips, r.connections);
+    }
+
     session.send(ssh::SessionCmd::Disconnect);
     std::thread::sleep(Duration::from_millis(300));
     Ok(())

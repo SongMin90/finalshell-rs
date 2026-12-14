@@ -200,6 +200,49 @@ const DISK_SCRIPT: &str = r#"
 df -P -B1 2>/dev/null | grep -vE '^(tmpfs|devtmpfs|udev|overlay|shm)'
 "#;
 
+// ───────────────────────── Windows ─────────────────────────
+//
+// SSH exec 在 Windows 上由 cmd.exe 执行，多行脚本只会跑第一行，
+// 所以统一用 ` & ` 串成单行。段名加 WIN 前缀，避免与 POSIX 解析逻辑冲突。
+
+/// 一次性采样（Windows）。网络/磁盘性能计数器是**累计值**，与 POSIX 一样由 Rust 侧做差分。
+const COLLECT_SCRIPT_WIN: &str = "\
+ echo ===WINCPU=== & \
+ wmic cpu get loadpercentage /value & \
+ echo ===WINMEM=== & \
+ wmic OS get TotalVisibleMemorySize,FreePhysicalMemory,LastBootUpTime /value & \
+ echo ===WINPROC=== & \
+ wmic process get ProcessId /value & \
+ echo ===WINTCP=== & \
+ netstat -an -p tcp & \
+ echo ===WINNET=== & \
+ wmic path Win32_PerfRawData_Tcpip_NetworkInterface get Name,BytesReceivedPersec,BytesSentPersec /format:csv & \
+ echo ===WINDISKIO=== & \
+ wmic path Win32_PerfRawData_PerfDisk_LogicalDisk get Name,DiskReadBytesPersec,DiskWriteBytesPersec /format:csv & \
+ echo ===END===";
+
+/// 静态信息（Windows）
+const INFO_SCRIPT_WIN: &str = "\
+ echo ===HOST=== & \
+ hostname & \
+ echo ===WINOS=== & \
+ wmic os get Caption,Version /value & \
+ echo ===CPUMODEL=== & \
+ wmic cpu get Name /value & \
+ echo ===CORES=== & \
+ wmic cpu get NumberOfLogicalProcessors /value & \
+ echo ===IPADDR=== & \
+ ipconfig & \
+ echo ===END===";
+
+/// 进程列表（Windows）：PerfFormattedData 直接给出算好的 CPU 百分比
+const PROC_SCRIPT_WIN: &str = "\
+ wmic path Win32_PerfFormattedData_PerfProc_Process get IDProcess,Name,PercentProcessorTime,WorkingSet /format:csv";
+
+/// 逻辑盘（Windows）
+const DISK_SCRIPT_WIN: &str = "\
+ wmic logicaldisk get DeviceID,DriveType,FreeSpace,Size,FileSystem /format:csv";
+
 /// 解析 /proc/stat CPU 行 → (total, idle)
 fn parse_cpu_line(line: &str) -> Option<(u64, u64)> {
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -213,6 +256,15 @@ fn parse_cpu_line(line: &str) -> Option<(u64, u64)> {
     let total: u64 = vals.iter().sum();
     let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
     Some((total, idle))
+}
+
+/// 采集目标的操作系统类别（决定用哪套脚本）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsKind {
+    /// Linux / Unix：读 /proc、ps、df
+    Posix,
+    /// Windows：wmic / netstat / tasklist
+    Windows,
 }
 
 /// 监控采集器（持有上一次的原始计数用于差分）
@@ -230,6 +282,10 @@ pub struct MonitorCollector {
     /// socket inode → pid（仅无 ss/netstat 的回退路径需要，缓存复用）
     inode_map: std::collections::HashMap<u64, u32>,
     inode_map_tick: u64,
+    /// 目标 OS 类别，首次采集时探测一次
+    os_kind: Option<OsKind>,
+    /// Windows 进程性能计数器是否已热身
+    win_proc_warmed: bool,
     pub history: MonitorHistory,
     info_loaded: bool,
 }
@@ -248,14 +304,188 @@ impl MonitorCollector {
             prev_listen_time: None,
             inode_map: std::collections::HashMap::new(),
             inode_map_tick: 0,
+            os_kind: None,
+            win_proc_warmed: false,
             history: MonitorHistory::new(capacity),
             info_loaded: false,
         }
     }
 
+    /// 目标 OS 类别（首次探测后缓存）
+    pub fn os_kind(&self) -> Option<OsKind> {
+        self.os_kind
+    }
+
+    /// 探测目标 OS：`%OS%` 在 cmd 里展开为 Windows_NT；POSIX shell 保持字面量。
+    async fn detect_os(session: &Arc<SessionHandle>) -> OsKind {
+        match session.exec_async("echo FSR_OS_%OS%", 10).await {
+            Ok(o) if o.stdout.contains("FSR_OS_Windows_NT") => OsKind::Windows,
+            _ => OsKind::Posix,
+        }
+    }
+
+    /// 解析 Windows 采样段，填充 `sample`
+    fn parse_windows_sample(
+        &mut self,
+        sections: &std::collections::HashMap<String, String>,
+        elapsed: f64,
+        sample: &mut MonitorSample,
+    ) {
+        // CPU：wmic 直接给百分比（多路 CPU 取平均）
+        if let Some(sec) = sections.get("WINCPU") {
+            let vals: Vec<f64> = wmic_values(sec, "LoadPercentage")
+                .iter()
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if !vals.is_empty() {
+                sample.cpu = vals.iter().sum::<f64>() / vals.len() as f64;
+            }
+        }
+
+        // 内存：单位 KB
+        if let Some(sec) = sections.get("WINMEM") {
+            let total_kb = wmic_first(sec, "TotalVisibleMemorySize").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let free_kb = wmic_first(sec, "FreePhysicalMemory").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            if total_kb > 0 {
+                let total = total_kb * 1024;
+                let used = total.saturating_sub(free_kb * 1024);
+                sample.mem_total = total;
+                sample.mem_used = used;
+                sample.mem = used as f64 / total as f64 * 100.0;
+            }
+            // 运行时长：LastBootUpTime=20241105054236.097029+480（与内存同一次 wmic 调用）
+            if let Some(secs) = wmic_first(sec, "LastBootUpTime").and_then(|v| parse_wmi_datetime(&v)) {
+                sample.uptime = secs;
+            }
+        }
+
+        // 进程数：数 ProcessId= 行
+        if let Some(sec) = sections.get("WINPROC") {
+            sample.proc_count = sec.lines().filter(|l| l.trim_start().starts_with("ProcessId=")).count() as u32;
+        }
+
+        // TCP 连接数
+        if let Some(sec) = sections.get("WINTCP") {
+            sample.tcp_count = sec.lines().filter(|l| l.contains("ESTABLISHED")).count() as u32;
+        }
+
+        // 网络：累计字节数，差分算速率
+        if let Some(sec) = sections.get("WINNET") {
+            let mut rx = 0u64;
+            let mut tx = 0u64;
+            let mut ifaces = Vec::new();
+            let mut cur_map = std::collections::HashMap::new();
+            for row in parse_wmic_csv(sec) {
+                let (Some(name), Some(rx_s), Some(tx_s)) =
+                    (row.get("Name"), row.get("BytesReceivedPersec"), row.get("BytesSentPersec"))
+                else {
+                    continue;
+                };
+                let (Some(rxv), Some(txv)) = (rx_s.parse::<u64>().ok(), tx_s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                rx += rxv;
+                tx += txv;
+                let (prx, ptx) = self.prev_ifaces.get(name).copied().unwrap_or((rxv, txv));
+                ifaces.push(NetInterface {
+                    name: name.clone(),
+                    rx_rate: rxv.saturating_sub(prx) as f64 / elapsed,
+                    tx_rate: txv.saturating_sub(ptx) as f64 / elapsed,
+                    rx_total: rxv,
+                    tx_total: txv,
+                    addr: self.iface_addrs.get(name).cloned().unwrap_or_default(),
+                    ..Default::default()
+                });
+                cur_map.insert(name.clone(), (rxv, txv));
+            }
+            if let Some((prx, ptx)) = self.prev_net {
+                sample.net_rx = rx.saturating_sub(prx) as f64 / elapsed;
+                sample.net_tx = tx.saturating_sub(ptx) as f64 / elapsed;
+            }
+            self.prev_net = Some((rx, tx));
+            self.prev_ifaces = cur_map;
+            ifaces.sort_by(|a, b| b.rx_rate.partial_cmp(&a.rx_rate).unwrap_or(std::cmp::Ordering::Equal));
+            self.history.interfaces = ifaces;
+        }
+
+        // 磁盘 IO：累计字节数；_Total 与各盘重复，必须跳过
+        if let Some(sec) = sections.get("WINDISKIO") {
+            let mut read = 0u64;
+            let mut write = 0u64;
+            for row in parse_wmic_csv(sec) {
+                let (Some(name), Some(r), Some(w)) = (
+                    row.get("Name"),
+                    row.get("DiskReadBytesPersec"),
+                    row.get("DiskWriteBytesPersec"),
+                ) else {
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("_Total") {
+                    continue;
+                }
+                read += r.parse::<u64>().unwrap_or(0);
+                write += w.parse::<u64>().unwrap_or(0);
+            }
+            if let Some((pr, pw)) = self.prev_disk {
+                sample.disk_read = read.saturating_sub(pr) as f64 / elapsed;
+                sample.disk_write = write.saturating_sub(pw) as f64 / elapsed;
+            }
+            self.prev_disk = Some((read, write));
+        }
+    }
+
+    /// 加载 Windows 静态信息（主机名 / 系统版本 / CPU / 网卡 IP）
+    async fn load_info_windows(&mut self, session: &Arc<SessionHandle>) {
+        let Ok(info) = session.exec_async(INFO_SCRIPT_WIN, 25).await else { return };
+        let sec = parse_sections(&info.stdout);
+        self.history.hostname = sec
+            .get("HOST")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let os_caption = sec.get("WINOS").and_then(|s| wmic_first(s, "Caption"));
+        let os_ver = sec.get("WINOS").and_then(|s| wmic_first(s, "Version"));
+        // 期望显示「Microsoft Windows Server 2008 R2 Enterprise (6.1.7601)」
+        self.history.os = match (&os_caption, &os_ver) {
+            (Some(c), Some(v)) => format!("{} ({})", c.trim(), v.trim()),
+            (Some(c), None) => c.trim().to_string(),
+            _ => String::new(),
+        };
+        self.history.kernel = os_ver.map(|v| v.trim().to_string()).unwrap_or_default();
+        self.history.cpu_model = sec
+            .get("CPUMODEL")
+            .and_then(|s| wmic_first(s, "Name"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        self.history.cpu_cores_count = sec
+            .get("CORES")
+            .and_then(|s| wmic_first(s, "NumberOfLogicalProcessors"))
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+
+        // ipconfig 输出：取带 IPv4 的适配器名与地址
+        if let Some(ip_sec) = sec.get("IPADDR") {
+            let map = parse_ipconfig(ip_sec);
+            self.iface_addrs = map;
+            for i in &mut self.history.interfaces {
+                if let Some(a) = self.iface_addrs.get(&i.name) {
+                    i.addr = a.clone();
+                }
+            }
+        }
+    }
+
     /// 采集一次（异步）。返回是否成功。
     pub async fn collect(&mut self, session: &Arc<SessionHandle>) -> bool {
-        let result = session.exec_async(COLLECT_SCRIPT, 8).await;
+        if self.os_kind.is_none() {
+            self.os_kind = Some(Self::detect_os(session).await);
+        }
+        let windows = self.os_kind == Some(OsKind::Windows);
+        let (script, timeout) = if windows {
+            (COLLECT_SCRIPT_WIN, 40)
+        } else {
+            (COLLECT_SCRIPT, 8)
+        };
+        let result = session.exec_async(script, timeout).await;
         let outcome = match result {
             Ok(o) => o,
             Err(e) => {
@@ -429,6 +659,11 @@ impl MonitorCollector {
             sample.tcp_count = tcp_sec.trim().parse().unwrap_or(0);
         }
 
+        // ── Windows 分支（段名带 WIN 前缀，上面的 POSIX 逻辑不会命中）
+        if windows {
+            self.parse_windows_sample(&sections, elapsed, &mut sample);
+        }
+
         self.prev_time = Some(now);
         self.history.push(sample);
         self.history.last_error = None;
@@ -437,7 +672,9 @@ impl MonitorCollector {
         // 首次加载静态信息
         if !self.info_loaded {
             self.info_loaded = true;
-            if let Ok(info) = session.exec_async(INFO_SCRIPT, 8).await {
+            if windows {
+                self.load_info_windows(session).await;
+            } else if let Ok(info) = session.exec_async(INFO_SCRIPT, 8).await {
                 let sec = parse_sections(&info.stdout);
                 self.history.hostname = sec.get("HOST").map(|s| s.trim().to_string()).unwrap_or_default();
                 self.history.os = sec.get("OS").map(|s| s.trim().to_string()).unwrap_or_default();
@@ -467,6 +704,21 @@ impl MonitorCollector {
 
     /// 采集进程列表
     pub async fn collect_processes(&mut self, session: &Arc<SessionHandle>) {
+        if self.os_kind == Some(OsKind::Windows) {
+            // PerfFormattedData 的性能计数器需要「上一次采样点」才给出非零百分比，
+            // 首次查询几乎全是 0，所以先热身一次（结果丢弃）。
+            if !self.win_proc_warmed {
+                self.win_proc_warmed = true;
+                let _ = session.exec_async(PROC_SCRIPT_WIN, 20).await;
+            }
+            if let Ok(o) = session.exec_async(PROC_SCRIPT_WIN, 20).await {
+                self.history.processes = parse_processes_windows(
+                    &o.stdout,
+                    self.history.latest().map(|s| s.mem_total).unwrap_or(0),
+                );
+            }
+            return;
+        }
         if let Ok(o) = session.exec_async(PROC_SCRIPT, 8).await {
             self.history.processes = parse_processes(&o.stdout);
         }
@@ -474,6 +726,12 @@ impl MonitorCollector {
 
     /// 采集网络监听表（监听套接字 + 连接数 + 每进程 TCP 速率）
     pub async fn collect_listeners(&mut self, session: &Arc<SessionHandle>) {
+        if self.os_kind == Some(OsKind::Windows) {
+            let Ok(o) = session.exec_async(net_listen::LISTEN_SCRIPT_WIN, 20).await else { return };
+            self.history.listeners = net_listen::parse_listen_windows(&o.stdout);
+            self.prev_listen_time = Some(Instant::now());
+            return;
+        }
         let Ok(o) = session.exec_async(net_listen::LISTEN_SCRIPT, 12).await else { return };
         let now = Instant::now();
         let elapsed = self
@@ -496,6 +754,12 @@ impl MonitorCollector {
 
     /// 采集磁盘分区
     pub async fn collect_disks(&mut self, session: &Arc<SessionHandle>) {
+        if self.os_kind == Some(OsKind::Windows) {
+            if let Ok(o) = session.exec_async(DISK_SCRIPT_WIN, 15).await {
+                self.history.disks = parse_disks_windows(&o.stdout);
+            }
+            return;
+        }
         if let Ok(o) = session.exec_async(DISK_SCRIPT, 8).await {
             let mut disks = Vec::new();
             for line in o.stdout.lines().skip(1) {
@@ -574,6 +838,205 @@ fn parse_processes(stdout: &str) -> Vec<ProcessInfo> {
     procs
 }
 
+/// 解析 Windows 进程列表（`Win32_PerfFormattedData_PerfProc_Process` CSV）。
+///
+/// 列：Node,IDProcess,Name,PercentProcessorTime,WorkingSet
+/// - `PercentProcessorTime` 是**单核相对**百分比（与 ps 的 %CPU 同语义，多线程可超 100）
+/// - `Name` 可能带 `#1` 后缀（同名进程重复），去掉后便于图标匹配
+fn parse_processes_windows(stdout: &str, mem_total: u64) -> Vec<ProcessInfo> {
+    let mut procs = Vec::new();
+    for row in parse_wmic_csv(stdout) {
+        let (Some(pid_s), Some(name)) = (row.get("IDProcess"), row.get("Name")) else { continue };
+        let pid: u32 = pid_s.parse().unwrap_or(0);
+        let cpu: f64 = row.get("PercentProcessorTime").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let rss: u64 = row.get("WorkingSet").and_then(|s| s.parse().ok()).unwrap_or(0);
+        // 跳过节道进程与 _Total 汇总
+        if pid == 0 || name.eq_ignore_ascii_case("_Total") || name.eq_ignore_ascii_case("Idle") {
+            continue;
+        }
+        // 去掉重复实例后缀 #N
+        let clean = match name.rfind('#') {
+            Some(i) if name[i + 1..].chars().all(|c| c.is_ascii_digit()) => name[..i].to_string(),
+            _ => name.clone(),
+        };
+        let mem = if mem_total > 0 { rss as f64 / mem_total as f64 * 100.0 } else { 0.0 };
+        procs.push(ProcessInfo {
+            pid,
+            // Windows 下拿用户名需要额外 WMI 查询，用量不值这个开销
+            user: String::new(),
+            cpu,
+            mem,
+            rss,
+            command: name.clone(),
+            name: clean,
+        });
+    }
+    procs.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+    procs.truncate(80);
+    procs
+}
+
+/// 解析 Windows 逻辑盘（`wmic logicaldisk` CSV）。
+/// DriveType 2=可移动 3=本地 4=网络 5=光驱；只保留 2/3/4 且有容量的。
+fn parse_disks_windows(stdout: &str) -> Vec<DiskInfo> {
+    let mut disks = Vec::new();
+    for row in parse_wmic_csv(stdout) {
+        let (Some(id), Some(free), Some(size)) =
+            (row.get("DeviceID"), row.get("FreeSpace"), row.get("Size"))
+        else {
+            continue;
+        };
+        let drive_type: u32 = row.get("DriveType").and_then(|s| s.parse().ok()).unwrap_or(0);
+        if !matches!(drive_type, 2 | 3 | 4) {
+            continue;
+        }
+        let (Ok(total), Ok(avail)) = (size.parse::<u64>(), free.parse::<u64>()) else { continue };
+        if total == 0 {
+            continue;
+        }
+        let used = total.saturating_sub(avail);
+        disks.push(DiskInfo {
+            filesystem: row
+                .get("FileSystem")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "-".into()),
+            // Windows 没有单独挂载点，盘符就是挂载点
+            mount: format!("{}\\", id.trim_end_matches('\\')),
+            total,
+            used,
+            avail,
+            percent: used as f64 / total as f64 * 100.0,
+        });
+    }
+    disks
+}
+
+/// 解析 `ipconfig` 输出 → { 适配器名: IPv4/CIDR }。
+///
+/// 注意 ipconfig 里 `IPv4 Address` 在 `Subnet Mask` **之前**，
+/// 所以先缓存地址，等掩码到了再拼 CIDR。
+fn parse_ipconfig(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut cur: Option<String> = None;
+    let mut pending_ip: Option<String> = None;
+    let mut pending_mask: Option<String> = None;
+
+    let flush = |map: &mut std::collections::HashMap<String, String>,
+                 cur: &Option<String>,
+                 ip: &mut Option<String>,
+                 mask: &mut Option<String>| {
+        if let (Some(name), Some(addr)) = (cur, ip.take()) {
+            let val = match mask.take() {
+                Some(m) => format!("{addr}/{}", mask_bits(&m)),
+                None => addr,
+            };
+            map.insert(name.clone(), val);
+        }
+        *mask = None;
+    };
+
+    for line in text.lines() {
+        let line = line.trim();
+        // 适配器标题行通常是「... adapter <名字>:」
+        if line.ends_with(':') && (line.contains("adapter") || line.contains("适配器")) {
+            flush(&mut map, &cur, &mut pending_ip, &mut pending_mask);
+            cur = Some(line.trim_end_matches(':').to_string());
+            continue;
+        }
+        if cur.is_none() {
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else { continue };
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key.contains("IPv4") {
+            pending_ip = Some(val.to_string());
+        } else if key.contains("Subnet Mask") || key.contains("子网掩码") {
+            pending_mask = Some(val.to_string());
+            // 掩码到了，立即拼成 CIDR
+            if let (Some(name), Some(addr)) = (&cur, pending_ip.take()) {
+                let v = match pending_mask.take() {
+                    Some(m) => format!("{addr}/{}bit", mask_bits(&m)),
+                    None => addr,
+                };
+                map.insert(name.clone(), v);
+            }
+        }
+    }
+    flush(&mut map, &cur, &mut pending_ip, &mut pending_mask);
+    map
+}
+
+/// `255.255.255.0` → `24`
+fn mask_bits(mask: &str) -> u32 {
+    mask.split('.')
+        .filter_map(|o| o.parse::<u32>().ok())
+        .map(|o| o.count_ones())
+        .sum()
+}
+
+/// `wmic ... /value` 输出解析：返回某 key 的所有值
+fn wmic_values(sec: &str, key: &str) -> Vec<String> {
+    let prefix = format!("{key}=");
+    sec.lines()
+        .filter_map(|l| l.trim().strip_prefix(&prefix))
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
+/// `wmic ... /value` 取第一个非空值
+fn wmic_first(sec: &str, key: &str) -> Option<String> {
+    wmic_values(sec, key).into_iter().find(|s| !s.is_empty())
+}
+
+/// 解析 `wmic ... /format:csv`：首行是表头，按列名索引，容忍缺列/空行。
+fn parse_wmic_csv(sec: &str) -> Vec<std::collections::HashMap<String, String>> {
+    let mut out = Vec::new();
+    let mut header: Option<Vec<String>> = None;
+    for line in sec.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<String> = line.split(',').map(|s| s.trim().to_string()).collect();
+        match &header {
+            None => header = Some(cols),
+            Some(h) => {
+                if cols.len() != h.len() {
+                    continue;
+                }
+                out.push(h.iter().cloned().zip(cols).collect());
+            }
+        }
+    }
+    out
+}
+
+/// `20241105054236.097029+480` → 距当前时刻的秒数。
+///
+/// WMI 的 DMTF 日期时间：前 14 位 YYYYMMDDHHMMSS，可选微秒，
+/// 尾部 ±NNN 是相对 UTC 的**分钟**偏移。
+fn parse_wmi_datetime(v: &str) -> Option<f64> {
+    let v = v.trim();
+    let base: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if base.len() < 14 {
+        return None;
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(&base[..14], "%Y%m%d%H%M%S").ok()?;
+    // 尾部的时区偏移（分钟）
+    let rest = &v[base.len()..];
+    let tz = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let sign = if tz.starts_with('-') { -1i64 } else { 1 };
+    let tz_min: i64 = tz.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0) * sign;
+    // naive 是「当地时刻」，减掉偏移得到 UTC
+    let boot_utc = naive - chrono::Duration::minutes(tz_min);
+    let secs = (chrono::Utc::now().naive_utc() - boot_utc).num_seconds();
+    Some(secs.max(0) as f64)
+}
+
 /// 解析 ===NAME=== 分段
 fn parse_sections(text: &str) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
@@ -640,6 +1103,133 @@ pub fn spawn_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 真实 Windows Server 2008 R2 采集输出（已脱敏：公网 IP → RFC5737）
+    const WIN_COLLECT: &str = include_str!("../../tests/fixtures/win_collect_server2008.txt");
+
+    #[test]
+    fn test_parse_windows_sample() {
+        let sec = parse_sections(WIN_COLLECT);
+        // 各段都解析出来了
+        for k in ["WINCPU", "WINMEM", "WINPROC", "WINTCP", "WINNET", "WINDISKIO"] {
+            assert!(sec.contains_key(k), "缺少段 {k}");
+        }
+
+        // CPU 百分比
+        let load = wmic_values(sec.get("WINCPU").unwrap(), "LoadPercentage");
+        assert!(!load.is_empty(), "应能读到 LoadPercentage");
+        let v: f64 = load[0].parse().unwrap();
+        assert!((0.0..=100.0).contains(&v), "CPU 负载应在 0-100: {v}");
+
+        // 内存：KB → bytes；uptime 与内存同一次 wmic 调用
+        let mem_sec = sec.get("WINMEM").unwrap();
+        let total: u64 = wmic_first(mem_sec, "TotalVisibleMemorySize").unwrap().parse().unwrap();
+        let free: u64 = wmic_first(mem_sec, "FreePhysicalMemory").unwrap().parse().unwrap();
+        assert!(total > free && free > 0, "总内存应大于空闲");
+        assert_eq!(total, 16776696, "16GB 机器（KB）");
+
+        // 运行时长：LastBootUpTime → 秒
+        let boot = wmic_first(mem_sec, "LastBootUpTime").expect("WINMEM 段应有 LastBootUpTime");
+        let up = parse_wmi_datetime(&boot).expect("应能解析 WMI 时间");
+        assert!(up > 0.0, "运行时长应为正: {up}");
+
+        // 进程数 / TCP 连接数
+        let procs = sec.get("WINPROC").unwrap()
+            .lines().filter(|l| l.trim_start().starts_with("ProcessId=")).count();
+        assert!(procs > 20, "进程数偏少: {procs}");
+        let tcp = sec.get("WINTCP").unwrap()
+            .lines().filter(|l| l.contains("ESTABLISHED")).count();
+        assert!(tcp > 0, "应有已建立连接");
+
+        // 网络：累计字节数，能按列名取到
+        let nics = parse_wmic_csv(sec.get("WINNET").unwrap());
+        assert!(!nics.is_empty(), "应至少有一块网卡");
+        let first = &nics[0];
+        assert!(first.contains_key("Name"), "网络 CSV 应有 Name 列");
+        let rx: u64 = first["BytesReceivedPersec"].parse().unwrap();
+        assert!(rx > 0, "累计接收字节应为正: {rx}");
+
+        // 磁盘 IO：_Total 与各盘重复，解析时需跳过
+        let disks = parse_wmic_csv(sec.get("WINDISKIO").unwrap());
+        assert!(disks.iter().any(|d| d["Name"] == "_Total"), "原始数据应含 _Total");
+        assert!(disks.iter().any(|d| d["Name"] == "C:"), "应含 C: 盘");
+    }
+
+    #[test]
+    fn test_parse_wmi_datetime() {
+        // 20241105054236.097029+480 = 2024-11-05 05:42:36 在 UTC+8
+        let secs = parse_wmi_datetime("20241105054236.097029+480").expect("应能解析");
+        assert!(secs > 0.0, "过去的时间点应得到正的秒数");
+        // 解析结果应与「当前时间 - 该时刻」一致（容差 60 秒）
+        let expect = chrono::Utc::now().naive_utc()
+            - (chrono::NaiveDateTime::parse_from_str("20241105054236", "%Y%m%d%H%M%S").unwrap()
+                - chrono::Duration::minutes(480));
+        let diff = (secs - expect.num_seconds() as f64).abs();
+        assert!(diff < 60.0, "运行时长偏差过大: {secs} vs {}", expect.num_seconds());
+        // 非法输入不 panic
+        assert!(parse_wmi_datetime("").is_none());
+        assert!(parse_wmi_datetime("abc").is_none());
+    }
+
+    #[test]
+    fn test_parse_disks_windows() {
+        let csv = "\nNode,DeviceID,DriveType,FileSystem,FreeSpace,Size\n\
+HOST,C:,3,NTFS,95924269056,322119397376\n\
+HOST,D:,5,,,\n\
+HOST,E:,2,FAT32,1000,2000\n";
+        let disks = parse_disks_windows(csv);
+        // 光驱 DriveType=5 且无容量 → 跳过
+        assert_eq!(disks.len(), 2, "应只保留本地盘和可移动盘: {disks:?}");
+        assert_eq!(disks[0].mount, "C:\\", "盘符就是挂载点，补一个反斜杠");
+        assert_eq!(disks[0].filesystem, "NTFS");
+        assert_eq!(disks[0].total, 322119397376);
+        assert_eq!(disks[0].avail, 95924269056);
+        assert_eq!(disks[0].used, 322119397376 - 95924269056);
+    }
+
+    #[test]
+    fn test_parse_processes_windows() {
+        let csv = "\nNode,IDProcess,Name,PercentProcessorTime,WorkingSet\n\
+HOST,4,System,0,188416\n\
+HOST,0,Idle,0,24576\n\
+HOST,0,_Total,812,999999\n\
+HOST,49248,BvSshServer,12,5000000\n\
+HOST,1234,wps#1,3,1312313344\n";
+        let procs = parse_processes_windows(csv, 16 * 1024 * 1024 * 1024);
+        // Idle / _Total 被跳过
+        assert!(procs.iter().all(|p| p.pid != 0), "不应包含 Idle/_Total");
+        let ssh = procs.iter().find(|p| p.name == "BvSshServer").expect("应有 BvSshServer");
+        assert_eq!(ssh.cpu, 12.0);
+        assert!(ssh.mem > 0.0 && ssh.mem < 1.0, "5MB/16GB 应远小于 1%: {}", ssh.mem);
+        // #N 后缀应被去掉，便于图标匹配
+        let wps = procs.iter().find(|p| p.pid == 1234).expect("应有 wps");
+        assert_eq!(wps.name, "wps", "应去掉 #1 后缀");
+        // 按 CPU 降序
+        assert!(procs[0].cpu >= procs[procs.len() - 1].cpu);
+    }
+
+    #[test]
+    fn test_mask_bits() {
+        assert_eq!(mask_bits("255.255.255.0"), 24);
+        assert_eq!(mask_bits("255.255.0.0"), 16);
+        assert_eq!(mask_bits("255.255.255.255"), 32);
+        assert_eq!(mask_bits("0.0.0.0"), 0);
+    }
+
+    #[test]
+    fn test_parse_ipconfig() {
+        let text = "\r\nWindows IP Configuration\r\n\r\n\
+Ethernet adapter \u{672c}\u{5730}\u{8fde}\u{63a5}:\r\n\r\n\
+   Connection-specific DNS Suffix  . : \r\n\
+   IPv4 Address. . . . . . . . . . . : 10.0.1.5\r\n\
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0\r\n\
+   Default Gateway . . . . . . . . . : 10.0.1.1\r\n";
+        let map = parse_ipconfig(text);
+        assert_eq!(map.len(), 1);
+        let (name, cidr) = map.iter().next().unwrap();
+        assert!(name.contains("adapter"), "适配器名: {name}");
+        assert_eq!(cidr, "10.0.1.5/24bit");
+    }
 
     #[test]
     fn test_parse_processes_real_ps_output() {

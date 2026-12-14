@@ -86,6 +86,16 @@ for d in /proc/[0-9]*; do
 done 2>/dev/null
 "#;
 
+/// Windows 采集脚本：netstat 一次给出监听与已建立连接，tasklist 提供 pid→进程名。
+///
+/// cmd.exe 下多行脚本只跑第一行，所以用 ` & ` 串成单行。
+pub const LISTEN_SCRIPT_WIN: &str = "\
+ echo ===WINNETSTAT=== & \
+ netstat -ano -p tcp & \
+ echo ===WINTASK=== & \
+ tasklist /fo csv /nh & \
+ echo ===END===";
+
 /// 拆 "addr:port"，兼容 `[::]:80`、`[::ffff:1.2.3.4]:443`、`*:6379`
 fn split_addr(s: &str) -> Option<(String, u16)> {
     let s = s.trim();
@@ -428,6 +438,130 @@ fn parse_names(text: &str) -> HashMap<u32, String> {
     map
 }
 
+/// 解析 Windows 监听表（`netstat -ano -p tcp` + `tasklist /fo csv /nh`）。
+///
+/// Windows 的 netstat 不提供每连接字节数，所以上传/下载恒为 0。
+/// 行语义与 POSIX 版一致：每个监听套接字一行，未归属到监听端口的已建立连接汇成 "-" 行。
+pub fn parse_listen_windows(stdout: &str) -> Vec<ListenEntry> {
+    let sec = parse_sections(stdout);
+
+    // tasklist CSV（带引号）："Image Name","PID",...
+    let mut names: HashMap<u32, String> = HashMap::new();
+    if let Some(task) = sec.get("WINTASK") {
+        for line in task.lines() {
+            let line = line.trim();
+            if !line.starts_with('"') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split("\",\"").collect();
+            if cols.len() < 2 {
+                continue;
+            }
+            let name = cols[0].trim_matches('"').to_string();
+            let pid = cols[1].trim_matches('"').parse::<u32>().ok().unwrap_or(0);
+            if pid > 0 {
+                names.insert(pid, name);
+            }
+        }
+    }
+
+    // netstat 行：Proto Local Foreign State PID
+    let mut listeners: Vec<(u32, String, u16, bool)> = Vec::new();
+    let mut conns: Vec<(u32, u16, String, u16)> = Vec::new();
+    if let Some(ns) = sec.get("WINNETSTAT") {
+        for line in ns.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 5 || parts[0] != "TCP" {
+                continue;
+            }
+            let Some((local_ip, local_port)) = split_addr(parts[1]) else { continue };
+            let Some((peer_ip, peer_port)) = split_addr(parts[2]) else { continue };
+            let pid: u32 = parts[4].parse().unwrap_or(0);
+            let (lip, ipv6) = normalize_ip(&local_ip);
+            match parts[3] {
+                "LISTENING" => listeners.push((pid, lip, local_port, ipv6)),
+                "ESTABLISHED" => {
+                    let (pip, _) = normalize_ip(&peer_ip);
+                    conns.push((pid, local_port, pip, peer_port));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 监听行：按 (pid, port) 去重（同端口可能 v4/v6 各一行）
+    let mut rows: Vec<ListenEntry> = Vec::new();
+    let mut index: HashMap<(u32, u16), usize> = HashMap::new();
+    for (pid, ip, port, ipv6) in listeners {
+        let key = (pid, port);
+        if let Some(&i) = index.get(&key) {
+            let cur = &mut rows[i];
+            if cur.ipv6 && !ipv6 {
+                cur.listen_ip = ip;
+                cur.ipv6 = false;
+            }
+            continue;
+        }
+        index.insert(key, rows.len());
+        rows.push(ListenEntry {
+            pid,
+            name: names.get(&pid).cloned().unwrap_or_default(),
+            listen_ip: ip,
+            port,
+            ipv6,
+            ..Default::default()
+        });
+    }
+
+    // 归属连接：本端端口命中该进程监听端口 → 计入监听行；其余归 "-" 行
+    let mut leftover: HashMap<u32, Vec<(u16, String, u16)>> = HashMap::new();
+    for (pid, local_port, peer_ip, peer_port) in conns {
+        match index.get(&(pid, local_port)) {
+            Some(&ri) => {
+                let row = &mut rows[ri];
+                row.connections += 1;
+                row.conns.push(ConnDetail {
+                    peer_ip,
+                    peer_port,
+                    local_port,
+                    tx_rate: 0.0,
+                    rx_rate: 0.0,
+                });
+            }
+            None => leftover.entry(pid).or_default().push((local_port, peer_ip, peer_port)),
+        }
+    }
+
+    for row in &mut rows {
+        let set: HashSet<&str> = row.conns.iter().map(|c| c.peer_ip.as_str()).collect();
+        row.peer_ips = set.len() as u32;
+    }
+
+    // "-" 行：进程剩余连接
+    let mut extra: Vec<ListenEntry> = Vec::new();
+    for (pid, list) in leftover {
+        let mut e = ListenEntry {
+            pid,
+            name: names.get(&pid).cloned().unwrap_or_default(),
+            listen_ip: "-".into(),
+            port: 0,
+            ..Default::default()
+        };
+        for (local_port, peer_ip, peer_port) in list {
+            e.connections += 1;
+            e.conns.push(ConnDetail { peer_ip, peer_port, local_port, tx_rate: 0.0, rx_rate: 0.0 });
+        }
+        let set: HashSet<&str> = e.conns.iter().map(|c| c.peer_ip.as_str()).collect();
+        e.peer_ips = set.len() as u32;
+        extra.push(e);
+    }
+    extra.sort_by(|a, b| b.connections.cmp(&a.connections).then(a.pid.cmp(&b.pid)));
+
+    rows.sort_by(|a, b| a.port.cmp(&b.port).then(a.pid.cmp(&b.pid)));
+    rows.extend(extra);
+    rows
+}
+
 /// 解析 inode → pid 映射
 pub fn parse_inode_map(text: &str) -> HashMap<u64, u32> {
     let mut map = HashMap::new();
@@ -446,6 +580,50 @@ mod tests {
     use super::*;
 
     const REAL: &str = include_str!("../../tests/fixtures/net_listen_centos7.txt");
+
+    /// 真实 Windows Server 2008 R2 监听表（已脱敏）
+    const REAL_WIN: &str = include_str!("../../tests/fixtures/win_listen_server2008.txt");
+
+    #[test]
+    fn test_parse_windows_listeners() {
+        let rows = parse_listen_windows(REAL_WIN);
+        assert!(!rows.is_empty(), "应解析出监听行");
+
+        // 22 端口：Bitvise，PID 49248，进程名来自 tasklist
+        let ssh = rows.iter().find(|r| r.port == 22).expect("缺少 22 端口");
+        assert_eq!(ssh.pid, 49248);
+        assert!(ssh.name.to_lowercase().contains("bvssh"), "进程名: {}", ssh.name);
+        assert_eq!(ssh.listen_ip, "0.0.0.0");
+
+        // 每个监听行 PID 应非 0（_ano 带了 PID 列）
+        assert!(rows.iter().filter(|r| r.port > 0).all(|r| r.pid > 0), "监听行应有 PID");
+
+        // 行不得重复（同端口 v4/v6 应合并）
+        let mut keys: Vec<(u32, u16)> = rows.iter().map(|r| r.key()).collect();
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "行不应重复");
+
+        // 无监听端口的进程应有 "-" 行
+        let dash: Vec<&ListenEntry> = rows.iter().filter(|r| r.port == 0).collect();
+        assert!(!dash.is_empty(), "应有 '-' 行（无监听端口的已建立连接）");
+        assert!(dash.iter().all(|r| r.listen_ip == "-" && r.connections > 0));
+
+        // Windows netstat 无每连接字节数 → 速率恒为 0（不 panic 即可）
+        assert!(rows.iter().all(|r| r.tx_rate == 0.0 && r.rx_rate == 0.0));
+
+        // 监听行在前（按端口升序），"-" 行沉底
+        let first_dash = rows.iter().position(|r| r.port == 0).unwrap_or(rows.len());
+        assert!(rows[..first_dash].iter().all(|r| r.port > 0), "'-' 行应在最后");
+    }
+
+    #[test]
+    fn test_parse_windows_listeners_empty() {
+        assert!(parse_listen_windows("").is_empty());
+        // 只有段头没有数据
+        assert!(parse_listen_windows("===WINNETSTAT===\n===WINTASK===\n===END===\n").is_empty());
+    }
 
     #[test]
     fn test_parse_real_centos7() {

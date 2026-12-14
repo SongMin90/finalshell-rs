@@ -62,10 +62,13 @@ pub fn show(ui: &mut Ui, tab: &mut Tab) {
     // ── 概览：按栏宽自适应列数，避免窄栏挤压
     let avail = ui.available_width();
     let per_row = if avail >= 380.0 { 4 } else if avail >= 260.0 { 3 } else { 2 };
+    // Windows 没有 load average 概念（Win2008 也没有 ProcessorQueueLength 计数器），
+    // 显示 0.00 会误导，改成「—」。
+    let is_windows = snap.os.contains("Windows");
     let cards: [(&str, String, Color32); 8] = [
         ("CPU", format!("{:.1}%", latest.cpu), pct_color(latest.cpu)),
         ("内存", format!("{:.1}%", latest.mem), pct_color(latest.mem)),
-        ("负载", format!("{:.2}", latest.load1), Color32::from_rgb(0x3b, 0x8e, 0xea)),
+        ("负载", if is_windows { "—".to_string() } else { format!("{:.2}", latest.load1) }, Color32::from_rgb(0x3b, 0x8e, 0xea)),
         ("进程", format!("{}", latest.proc_count), Color32::from_rgb(0x3b, 0x8e, 0xea)),
         ("↓下行", human_rate(latest.net_rx), Color32::from_rgb(0x23, 0xd1, 0x8b)),
         ("↑上行", human_rate(latest.net_tx), Color32::from_rgb(0xe5, 0xc0, 0x7b)),
@@ -88,9 +91,8 @@ pub fn show(ui: &mut Ui, tab: &mut Tab) {
             crate::sftp::human_size(latest.mem_used),
             crate::sftp::human_size(latest.mem_total),
         )).small().color(Color32::GRAY));
-        ui.label(RichText::new(format!(
-            "TCP {}  ·  运行 {}", latest.tcp_count, human_uptime(latest.uptime)
-        )).small().color(Color32::GRAY));
+        let tcp_txt = format!("TCP {}  ·  运行 {}", latest.tcp_count, human_uptime(latest.uptime));
+        ui.label(RichText::new(tcp_txt).small().color(Color32::GRAY));
     }
     ui.separator();
 
