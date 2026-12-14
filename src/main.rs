@@ -65,7 +65,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 560.0])
             .with_title("FinalShell-RS")
-            .with_app_id("finalshell-rs"),
+            .with_app_id("finalshell-rs")
+            .with_icon(app_icon()),
         ..Default::default()
     };
 
@@ -74,6 +75,21 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| Ok(Box::new(ui::App::new(cc)))),
     )
+}
+
+/// 窗口/任务栏图标。
+///
+/// `assets/icon_128.rgba` 是 128×128 原始 RGBA 字节（构建前由脚本生成并提交），
+/// 直接 `include_bytes!` 嵌入，避免引入 PNG 解码依赖。
+fn app_icon() -> egui::IconData {
+    const N: usize = 128;
+    const RGBA: &[u8] = include_bytes!("../assets/icon_128.rgba");
+    debug_assert_eq!(RGBA.len(), N * N * 4, "图标数据尺寸不符");
+    egui::IconData {
+        rgba: RGBA.to_vec(),
+        width: N as u32,
+        height: N as u32,
+    }
 }
 
 /// CLI 采集网络监听表：连接 → 两次 collect_listeners（差分速率）→ 打印表格。

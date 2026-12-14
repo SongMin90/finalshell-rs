@@ -15,3 +15,6 @@
 *.dll binary
 *.class binary
 *.zip binary
+
+# 原始 RGBA 图标数据（include_bytes! 用）
+*.rgba binary
