@@ -235,9 +235,20 @@ const INFO_SCRIPT_WIN: &str = "\
  ipconfig & \
  echo ===END===";
 
-/// 进程列表（Windows）：PerfFormattedData 直接给出算好的 CPU 百分比
+/// 进程列表（Windows）。
+///
+/// 两段拼起来：
+/// - PROCLIST：`wmic process` 是**全量**（与 tasklist 一致的 141 个）
+/// - PROCCPU：`Win32_PerfFormattedData_PerfProc_Process` 只给**有性能数据的**进程
+///   （实测只有 137 个，漏掉部分系统/受保护进程），但它能给出算好的 CPU 百分比
+///
+/// 所以以 PROCLIST 为准，PROCCPU 仅用于按 PID 补 CPU%。
 const PROC_SCRIPT_WIN: &str = "\
- wmic path Win32_PerfFormattedData_PerfProc_Process get IDProcess,Name,PercentProcessorTime,WorkingSet /format:csv";
+ echo ===PROCLIST=== & \
+ wmic process get ProcessId,Name,WorkingSetSize /format:csv & \
+ echo ===PROCCPU=== & \
+ wmic path Win32_PerfFormattedData_PerfProc_Process get IDProcess,PercentProcessorTime /format:csv & \
+ echo ===END===";
 
 /// 逻辑盘（Windows）
 const DISK_SCRIPT_WIN: &str = "\
@@ -785,7 +796,10 @@ impl MonitorCollector {
 }
 
 /// 采集单个进程详情：基本信息 + 状态 + 完整命令行 + IO + 连接。
-pub async fn collect_process_detail(session: &Arc<SessionHandle>, pid: u32) -> anyhow::Result<String> {
+pub async fn collect_process_detail(session: &Arc<SessionHandle>, pid: u32, windows: bool) -> anyhow::Result<String> {
+    if windows {
+        return collect_process_detail_windows(session, pid).await;
+    }
     let script = format!(
         r#"P={pid}
 if [ ! -d /proc/$P ]; then echo "进程 $P 不存在"; exit 1; fi
@@ -811,6 +825,142 @@ echo '=== 网络连接(前20) ==='
         anyhow::bail!("{}", if o.stderr.trim().is_empty() { "无输出（进程可能已退出或权限不足）" } else { o.stderr.trim() });
     }
     Ok(o.stdout)
+}
+
+/// Windows 进程详情：wmic 取属性 + GetOwner（WMI 方法调用）+ netstat 筛本 pid。
+///
+/// Win2008 的 wmic 不支持 `get GetOwner`（报 Invalid query），必须用 `call GetOwner`。
+async fn collect_process_detail_windows(session: &Arc<SessionHandle>, pid: u32) -> anyhow::Result<String> {
+    let script = format!(
+        "echo ===PROC=== & \
+         wmic process where ProcessId={pid} get ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,WorkingSetSize,PageFileUsage,ThreadCount,HandleCount,CreationDate,UserModeTime,KernelModeTime /value & \
+         echo ===OWNER=== & \
+         wmic process where ProcessId={pid} call GetOwner & \
+         echo ===NET=== & \
+         netstat -ano -p tcp & \
+         echo ===END==="
+    );
+    let o = session.exec_async(&script, 25).await?;
+    let sec = parse_sections(&o.stdout);
+
+    let proc_sec = sec.get("PROC").map(|s| s.as_str()).unwrap_or("");
+    if wmic_first(proc_sec, "ProcessId").is_none() {
+        anyhow::bail!("进程 {pid} 不存在（可能已退出）");
+    }
+    let get = |k: &str| wmic_first(proc_sec, k).unwrap_or_default();
+    let num = |k: &str| get(k).trim().parse::<u64>().ok();
+
+    let name = get("Name");
+    let ppid = num("ParentProcessId").unwrap_or(0);
+    let threads = num("ThreadCount").unwrap_or(0);
+    let handles = num("HandleCount").unwrap_or(0);
+    let ws = num("WorkingSetSize").unwrap_or(0);
+    let pf = num("PageFileUsage").unwrap_or(0) * 1024;
+    // UserModeTime/KernelModeTime 单位 100ns
+    let utime = num("UserModeTime").unwrap_or(0) as f64 / 1e7;
+    let ktime = num("KernelModeTime").unwrap_or(0) as f64 / 1e7;
+    let created = parse_wmi_datetime(&get("CreationDate"));
+
+    // 所有者：`call GetOwner` 输出 instance of __PARAMETERS { Domain = "..."; User = "..."; }
+    let owner = {
+        let own = sec.get("OWNER").map(|s| s.as_str()).unwrap_or("");
+        let pick = |key: &str| -> String {
+            let pat = format!("{key} =");
+            own.lines()
+                .find(|l| l.trim_start().starts_with(&pat))
+                .and_then(|l| l.split('"').nth(1).map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+        let (d, u) = (pick("Domain"), pick("User"));
+        if u.is_empty() {
+            String::new()
+        } else if d.is_empty() {
+            u
+        } else {
+            format!("{d}\\{u}")
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str("=== 基本信息 ===\n");
+    out.push_str(&format!("PID        : {pid}\n"));
+    out.push_str(&format!("父进程     : {ppid}\n"));
+    out.push_str(&format!("名称       : {name}\n"));
+    if !owner.is_empty() {
+        out.push_str(&format!("所有者     : {owner}\n"));
+    }
+    out.push_str(&format!("线程数     : {threads}\n"));
+    out.push_str(&format!("句柄数     : {handles}\n"));
+    if let Some(secs) = created {
+        let start = chrono::Local::now() - chrono::Duration::seconds(secs as i64);
+        out.push_str(&format!("启动时间   : {}\n", start.format("%Y-%m-%d %H:%M:%S")));
+        out.push_str(&format!("运行时长   : {}\n", human_duration(secs)));
+    }
+    out.push_str(&format!("CPU 时间   : 用户 {utime:.2}s / 内核 {ktime:.2}s\n"));
+
+    out.push_str("\n=== 内存 ===\n");
+    out.push_str(&format!("工作集     : {}\n", crate::sftp::human_size(ws)));
+    out.push_str(&format!("页面文件   : {}\n", crate::sftp::human_size(pf)));
+
+    out.push_str("\n=== 完整命令行 ===\n");
+    let cmd = get("CommandLine");
+    if cmd.is_empty() {
+        out.push_str("（无：系统进程或权限不足）\n");
+    } else {
+        out.push_str(&cmd);
+        out.push('\n');
+    }
+
+    out.push_str("\n=== 可执行文件 ===\n");
+    let exe = get("ExecutablePath");
+    if exe.is_empty() {
+        out.push_str("（无）\n");
+    } else {
+        out.push_str(&exe);
+        out.push('\n');
+    }
+
+    // 网络连接：netstat 行末列是 pid
+    out.push_str("\n=== 网络连接 ===\n");
+    let want = pid.to_string();
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(net) = sec.get("NET") {
+        for l in net.lines() {
+            let t = l.trim();
+            if !t.starts_with("TCP") {
+                continue;
+            }
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 5 && parts[4] == want {
+                lines.push(t.to_string());
+            }
+        }
+    }
+    if lines.is_empty() {
+        out.push_str("（无）\n");
+    } else {
+        for l in lines.iter().take(20) {
+            out.push_str(l);
+            out.push('\n');
+        }
+        if lines.len() > 20 {
+            out.push_str(&format!("… 共 {} 条，仅显示前 20 条\n", lines.len()));
+        }
+    }
+    Ok(out)
+}
+
+/// 秒 → 「N 天 N 时」/「N 时 N 分」/「N 分」
+fn human_duration(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    let (d, h, m) = (s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
+    if d > 0 {
+        format!("{d} 天 {h} 时")
+    } else if h > 0 {
+        format!("{h} 时 {m} 分")
+    } else {
+        format!("{m} 分")
+    }
 }
 
 /// 解析 ps -eo pid,user,pcpu,pmem,rss,args 输出（跳过表头）。
@@ -844,12 +994,28 @@ fn parse_processes(stdout: &str) -> Vec<ProcessInfo> {
 /// - `PercentProcessorTime` 是**单核相对**百分比（与 ps 的 %CPU 同语义，多线程可超 100）
 /// - `Name` 可能带 `#1` 后缀（同名进程重复），去掉后便于图标匹配
 fn parse_processes_windows(stdout: &str, mem_total: u64) -> Vec<ProcessInfo> {
+    let sec = parse_sections(stdout);
+
+    // CPU%：仅 PerfFormattedData 有，按 PID 建索引
+    let mut cpu_of: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+    if let Some(cpu_sec) = sec.get("PROCCPU") {
+        for row in parse_wmic_csv(cpu_sec) {
+            if let (Some(pid), Some(pct)) = (row.get("IDProcess"), row.get("PercentProcessorTime")) {
+                if let (Ok(pid), Ok(pct)) = (pid.parse::<u32>(), pct.parse::<f64>()) {
+                    cpu_of.insert(pid, pct);
+                }
+            }
+        }
+    }
+
+    // 全量进程列表：优先 PROCLIST 段；没有段头时把整段当作 CSV（单测/兼容）
+    let list_text = sec.get("PROCLIST").map(|s| s.as_str()).unwrap_or(stdout);
     let mut procs = Vec::new();
-    for row in parse_wmic_csv(stdout) {
-        let (Some(pid_s), Some(name)) = (row.get("IDProcess"), row.get("Name")) else { continue };
+    for row in parse_wmic_csv(list_text) {
+        let (Some(pid_s), Some(name)) = (row.get("ProcessId"), row.get("Name")) else { continue };
         let pid: u32 = pid_s.parse().unwrap_or(0);
-        let cpu: f64 = row.get("PercentProcessorTime").and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let rss: u64 = row.get("WorkingSet").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let cpu = cpu_of.get(&pid).copied().unwrap_or(0.0);
+        let rss: u64 = row.get("WorkingSetSize").and_then(|s| s.parse().ok()).unwrap_or(0);
         // 跳过节道进程与 _Total 汇总
         if pid == 0 || name.eq_ignore_ascii_case("_Total") || name.eq_ignore_ascii_case("Idle") {
             continue;
@@ -872,7 +1038,8 @@ fn parse_processes_windows(stdout: &str, mem_total: u64) -> Vec<ProcessInfo> {
         });
     }
     procs.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
-    procs.truncate(80);
+    // 不截断：面板自带滚动区。Windows 机器常有 140+ 进程，
+    // 截到 80 会让人觉得「进程显示不全」。
     procs
 }
 
@@ -1189,23 +1356,43 @@ HOST,E:,2,FAT32,1000,2000\n";
 
     #[test]
     fn test_parse_processes_windows() {
-        let csv = "\nNode,IDProcess,Name,PercentProcessorTime,WorkingSet\n\
-HOST,4,System,0,188416\n\
-HOST,0,Idle,0,24576\n\
-HOST,0,_Total,812,999999\n\
-HOST,49248,BvSshServer,12,5000000\n\
-HOST,1234,wps#1,3,1312313344\n";
-        let procs = parse_processes_windows(csv, 16 * 1024 * 1024 * 1024);
-        // Idle / _Total 被跳过
-        assert!(procs.iter().all(|p| p.pid != 0), "不应包含 Idle/_Total");
-        let ssh = procs.iter().find(|p| p.name == "BvSshServer").expect("应有 BvSshServer");
-        assert_eq!(ssh.cpu, 12.0);
+        // 全量列表来自 wmic process；CPU% 来自 PerfFormattedData（只覆盖部分进程）
+        let raw = "===PROCLIST===\n\n\
+Node,Name,ProcessId,WorkingSetSize\n\
+HOST,System,4,188416\n\
+HOST,Idle,0,24576\n\
+HOST,BvSshServer.exe,49248,5000000\n\
+HOST,wps,1234,1312313344\n\
+HOST,Alien.exe,7777,8192\n\
+===PROCCPU===\n\n\
+Node,IDProcess,PercentProcessorTime\n\
+HOST,4,0\n\
+HOST,49248,12\n\
+HOST,1234,3\n\
+===END===\n";
+        let procs = parse_processes_windows(raw, 16 * 1024 * 1024 * 1024);
+        // Idle(pid 0) 跳过
+        assert!(procs.iter().all(|p| p.pid != 0), "不应包含 Idle");
+        let ssh = procs.iter().find(|p| p.name == "BvSshServer.exe").expect("应有 BvSshServer");
+        assert_eq!(ssh.cpu, 12.0, "CPU% 应来自 PROCCPU 段");
+        assert_eq!(ssh.rss, 5000000, "内存应来自 PROCLIST 段");
         assert!(ssh.mem > 0.0 && ssh.mem < 1.0, "5MB/16GB 应远小于 1%: {}", ssh.mem);
-        // #N 后缀应被去掉，便于图标匹配
-        let wps = procs.iter().find(|p| p.pid == 1234).expect("应有 wps");
-        assert_eq!(wps.name, "wps", "应去掉 #1 后缀");
+
+        // 关键：PerfFormattedData 没覆盖到的进程也必须出现在列表里（CPU 记 0）
+        let alien = procs.iter().find(|p| p.pid == 7777).expect("Perf 未覆盖的进程也应列出");
+        assert_eq!(alien.cpu, 0.0);
+        assert_eq!(alien.name, "Alien.exe");
+
         // 按 CPU 降序
         assert!(procs[0].cpu >= procs[procs.len() - 1].cpu);
+    }
+
+    #[test]
+    fn test_parse_processes_windows_strips_suffix() {
+        // Perf 数据里同名进程带 #N；PROCLIST 里不带，这里校验 #N 去后缀仍然生效
+        let raw = "===PROCLIST===\nNode,Name,ProcessId,WorkingSetSize\nHOST,wps#1,1234,100\n===END===\n";
+        let procs = parse_processes_windows(raw, 1024);
+        assert_eq!(procs[0].name, "wps", "应去掉 #1 后缀");
     }
 
     #[test]

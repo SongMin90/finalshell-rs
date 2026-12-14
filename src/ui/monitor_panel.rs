@@ -186,6 +186,9 @@ fn show_processes(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h: f3
     let w_cmd = (avail - w_pid - w_user - w_cpu - w_mem - w_rss - 30.0).max(90.0);
 
     egui::ScrollArea::both().id_salt("proc_scroll").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+        // 关掉标签可选：否则行内 Label 自带 click+drag 感应且位于行矩形之上，
+        // 命中测试会把双击判给文字选择而不是进程行（表现为双击没反应）
+        ui.style_mut().interaction.selectable_labels = false;
         egui::Grid::new("proc_grid").num_columns(6).striped(true).spacing([6.0, 2.0]).show(ui, |ui| {
             let heads = [("PID", w_pid), ("用户", w_user), ("CPU%", w_cpu), ("内存%", w_mem), ("RSS", w_rss), ("命令", w_cmd)];
             for (i, (h, w)) in heads.iter().enumerate() {
@@ -202,7 +205,7 @@ fn show_processes(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h: f3
             }
             ui.end_row();
 
-            for p in procs.iter().take(80) {
+            for p in procs.iter().take(400) {
                 ui.add_sized([w_pid, 18.0], egui::Label::new(RichText::new(format!("{}", p.pid)).monospace().small()));
                 ui.add_sized([w_user, 18.0], egui::Label::new(RichText::new(&p.user).small()).truncate());
                 ui.add_sized([w_cpu, 18.0], egui::Label::new(RichText::new(format!("{:.1}", p.cpu)).monospace().small().color(pct_color(p.cpu))));
@@ -245,11 +248,12 @@ fn show_processes(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h: f3
     });
 
     if let Some((pid, command, user)) = open_detail {
+        let is_win = snap.os.contains("Windows");
         let rx = if let (TabKind::Ssh { session, .. }, Some(rt)) = (&tab.kind, &tab.async_runtime) {
             let (tx, rx) = std::sync::mpsc::channel();
             let sess = session.clone();
             rt.spawn(async move {
-                let r = crate::monitor::collect_process_detail(&sess, pid).await;
+                let r = crate::monitor::collect_process_detail(&sess, pid, is_win).await;
                 let _ = tx.send(r);
             });
             Some(rx)

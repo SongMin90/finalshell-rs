@@ -33,6 +33,20 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // CLI: --dump-proc <连接名或host> <pid>  打印单个进程详情（诊断用）
+    if let Some(pos) = args.iter().position(|a| a == "--dump-proc") {
+        let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        let pid: u32 = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let code = match dump_proc_cli(target, pid) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("[FAIL] {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
     // CLI: --dump-monitor <连接名或host>  采集监控指标并打印（诊断用）
     if let Some(pos) = args.iter().position(|a| a == "--dump-monitor") {
         let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
@@ -167,6 +181,62 @@ fn dump_listeners_cli(target: &str) -> anyhow::Result<()> {    use anyhow::Conte
     println!("进程列表 {} 个，前 5 个名称: {:?}",
         collector.history.processes.len(),
         collector.history.processes.iter().take(5).map(|p| (p.pid, &p.name)).collect::<Vec<_>>());
+    session.send(ssh::SessionCmd::Disconnect);
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+/// CLI 进程详情诊断：连接后直接调用与 GUI 同一个 collect_process_detail。
+fn dump_proc_cli(target: &str, pid: u32) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    anyhow::ensure!(pid > 0, "用法: --dump-proc <连接名或host> <pid>");
+
+    let config_dir = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")).join("finalshell-rs");
+    let store = config::ConfigStore::load(config_dir.clone());
+    let vault = config::Vault::open(&config_dir)?;
+    let profile = store.connections.iter().find(|c| c.name == target)
+        .or_else(|| store.connections.iter().find(|c| c.name.contains(target)))
+        .or_else(|| store.connections.iter().find(|c| c.host == target))
+        .cloned()
+        .with_context(|| format!("未找到连接: {target}"))?;
+
+    let password = vault.decrypt_opt(&profile.password_enc);
+    let passphrase = vault.decrypt_opt(&profile.key_passphrase_enc);
+    let known = store.known_hosts.get(&format!("{}:{}", profile.host, profile.port)).cloned();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let session = Arc::new(ssh::spawn_session(profile.clone(), password, passphrase, known));
+    let (state_tx, state_rx) = std::sync::mpsc::channel::<ssh::SessionState>();
+    let sess = session.clone();
+    std::thread::spawn(move || {
+        while let Ok(ev) = sess.event_rx.recv() {
+            match ev {
+                ssh::SessionEvent::State(s) => { let _ = state_tx.send(s); }
+                ssh::SessionEvent::HostKeyVerify { reply, .. } => { let _ = reply.send(true); }
+                ssh::SessionEvent::Closed => break,
+                _ => {}
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ok = false;
+    while Instant::now() < deadline {
+        match state_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ssh::SessionState::Connected) => { ok = true; break; }
+            Ok(ssh::SessionState::Failed(e)) => anyhow::bail!("连接失败: {e}"),
+            _ => continue,
+        }
+    }
+    anyhow::ensure!(ok, "30 秒内未连接成功");
+
+    let mut c = monitor::MonitorCollector::new(8);
+    rt.block_on(c.collect(&session));
+    let is_win = c.os_kind() == Some(monitor::OsKind::Windows);
+    println!("[连接] {} | OS 类别: {:?}", profile.name, c.os_kind());
+    let text = rt.block_on(monitor::collect_process_detail(&session, pid, is_win))?;
+    println!("\n{text}");
     session.send(ssh::SessionCmd::Disconnect);
     std::thread::sleep(Duration::from_millis(300));
     Ok(())
