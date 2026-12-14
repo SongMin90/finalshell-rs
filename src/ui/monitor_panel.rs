@@ -307,6 +307,30 @@ const SPLIT_H: f32 = 7.0;
 /// 监听表 8 列所需的最短监控栏宽（小于此名称列会被挤成两三个字符）
 pub const NET_MIN_WIDTH: f32 = 520.0;
 
+/// 固定列宽单元格：先分配精确宽度，再在格内画文字。
+///
+/// 不能用 `Ui::add_sized`——它在内容比请求宽度更宽时会撑开 frame
+/// （`Layout::next_frame_ignore_wrap` 里 `frame_size.x = max(内容宽, 可用宽)`），
+/// 后续列会被整行顶偏，表现为「列没对齐」。
+fn cell(ui: &mut Ui, w: f32, h: f32, text: &str, monospace: bool, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let mut rt = RichText::new(text).small().color(color);
+        if monospace {
+            rt = rt.monospace();
+        }
+        let mut c = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        c.set_clip_rect(rect);
+        c.style_mut().interaction.selectable_labels = false;
+        c.add(egui::Label::new(rt).truncate());
+    }
+    resp
+}
+
 /// 网络监听表：PID / 名称 / 监听IP / 端口 / IP数 / 连接数 / 上传 / 下载
 /// 选中一行后下方显示该行的连接明细（位置 / IP / 端口 / 上传 / 下载）。
 fn show_listeners(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h: f32) {
@@ -410,8 +434,16 @@ fn show_listen_table(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h:
         for (i, h) in heads.iter().enumerate() {
             let w = if i == 1 { w_name } else { widths[i] };
             let arrow = if col == i { if asc { "▲" } else { "▼" } } else { "" };
-            let lbl = egui::Label::new(RichText::new(format!("{h}{arrow}")).strong().small()).sense(Sense::click());
-            let r = child.add_sized([w, head_h], lbl);
+            // 固定列宽 + 格内截断，列位置不受文字长度影响
+            let (crect, r) = child.allocate_exact_size(egui::vec2(w, head_h), Sense::click());
+            let mut hc = child.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(crect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            hc.set_clip_rect(crect);
+            hc.style_mut().interaction.selectable_labels = false;
+            hc.add(egui::Label::new(RichText::new(format!("{h}{arrow}")).strong().small()).truncate());
             let _ = r.clone().on_hover_text(format!("{}\n点击排序", tips[i]));
             if r.clicked() {
                 if col == i {
@@ -467,26 +499,26 @@ fn show_listen_table(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h:
                 // 命中测试会把悬停/点击判给文字而不是整行（表现为点不中行）
                 child.style_mut().interaction.selectable_labels = false;
                 let fg = if is_sel { Color32::WHITE } else { Color32::from_rgb(0xd4, 0xd4, 0xd4) };
-                child.add_sized([widths[0], 18.0], egui::Label::new(
-                    RichText::new(if pid > 0 { format!("{pid}") } else { "-".into() }).monospace().small().color(fg)));
-                let name_area = child.allocate_ui_with_layout(
-                    egui::vec2(w_name, 18.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        crate::ui::proc_icon::show(ui, &name);
-                        ui.add(egui::Label::new(RichText::new(&name).small().color(fg)).truncate());
-                    },
+                let r0 = cell(&mut child, widths[0], 18.0, &if pid > 0 { format!("{pid}") } else { "-".into() }, true, fg);
+                // 名称列：图标 + 进程名，同样固定宽度
+                let (nrect, _) = child.allocate_exact_size(egui::vec2(w_name, 18.0), Sense::hover());
+                let mut nc = child.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(nrect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
-                let _ = name_area;
-                child.add_sized([widths[2], 18.0], egui::Label::new(RichText::new(&listen_ip).monospace().small().color(fg)).truncate());
-                child.add_sized([widths[3], 18.0], egui::Label::new(RichText::new(port_txt).monospace().small().color(fg)));
-                child.add_sized([widths[4], 18.0], egui::Label::new(RichText::new(ipn).monospace().small().color(fg)));
-                child.add_sized([widths[5], 18.0], egui::Label::new(
-                    RichText::new(cnt).monospace().small()
-                        .color(if r.connections > 0 { Color32::from_rgb(0x23, 0xd1, 0x8b) } else { Color32::GRAY })));
-                child.add_sized([widths[6], 18.0], egui::Label::new(RichText::new(tx).monospace().small().color(Color32::from_rgb(0xe5, 0xc0, 0x7b))));
-                child.add_sized([widths[7], 18.0], egui::Label::new(RichText::new(rx).monospace().small().color(Color32::from_rgb(0x23, 0xd1, 0x8b))));
+                nc.set_clip_rect(nrect);
+                nc.spacing_mut().item_spacing.x = 2.0;
+                nc.style_mut().interaction.selectable_labels = false;
+                crate::ui::proc_icon::show(&mut nc, &name);
+                nc.add(egui::Label::new(RichText::new(&name).small().color(fg)).truncate());
+                let r2 = cell(&mut child, widths[2], 18.0, &listen_ip, true, fg);
+                cell(&mut child, widths[3], 18.0, &port_txt, true, fg);
+                cell(&mut child, widths[4], 18.0, &ipn, true, fg);
+                let cnt_color = if r.connections > 0 { Color32::from_rgb(0x23, 0xd1, 0x8b) } else { Color32::GRAY };
+                cell(&mut child, widths[5], 18.0, &cnt, true, cnt_color);
+                cell(&mut child, widths[6], 18.0, &tx, true, Color32::from_rgb(0xe5, 0xc0, 0x7b));
+                let r7 = cell(&mut child, widths[7], 18.0, &rx, true, Color32::from_rgb(0x23, 0xd1, 0x8b));
             }
             let _ = resp.clone().on_hover_text(format!(
                 "{} (PID {})\n监听 {}{}\n{} 条连接\n单击查看连接明细",
@@ -557,19 +589,42 @@ fn show_conn_detail(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, height: 
     });
 
     let avail = ui.available_width();
-    let w = [46.0_f32, 52.0, 52.0];
     let gap = 3.0;
-    let w_loc = (avail - w.iter().sum::<f32>() - gap * 4.0 - 20.0).max(70.0);
+    // IP 列必须放得下完整 IPv4（最长 15 字符），否则被截成「ip 显示不全」；
+    // 实测最宽 IP 文本宽度，再留 8px 余量（比硬编码 116 更稳）
+    let ip_font = egui::FontId::monospace(
+        ui.style().text_styles.get(&egui::TextStyle::Small).map(|f| f.size).unwrap_or(11.0),
+    );
+    let longest = items
+        .iter()
+        .map(|(c, _)| c.peer_ip.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(15);
+    let sample: String = "0".repeat(longest);
+    let ip_text_w = ui.fonts_mut(|f| f.layout_no_wrap(sample, ip_font, Color32::WHITE).size().x);
+    let w_ip = (ip_text_w + 8.0).max(60.0);
+    let w_port = 50.0;
+    let w_rate = 52.0;
+    let w_loc = (avail - w_ip - w_port - w_rate * 2.0 - gap * 4.0 - 20.0).max(70.0);
+    let ws = [w_loc, w_ip, w_port, w_rate, w_rate];
     let heads = ["位置", "IP", "端口", "上传", "下载"];
 
     // 固定表头（滚动区外），与数据行同一套列宽
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        let ws = [w_loc, w[0], w[1], w[2], w[2]];
         for (i, h) in heads.iter().enumerate() {
             let arrow = if col == i { if asc { "▲" } else { "▼" } } else { "" };
-            let lbl = egui::Label::new(RichText::new(format!("{h}{arrow}")).strong().small()).sense(Sense::click());
-            if ui.add_sized([ws[i], 17.0], lbl).clicked() {
+            let (crect, hr) = ui.allocate_exact_size(egui::vec2(ws[i], 17.0), Sense::click());
+            let mut hc = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(crect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            hc.set_clip_rect(crect);
+            hc.style_mut().interaction.selectable_labels = false;
+            hc.add(egui::Label::new(RichText::new(format!("{h}{arrow}")).strong().small()).truncate());
+            if hr.clicked() {
                 if col == i {
                     tab.conn_sort_asc = !asc;
                 } else {
@@ -594,11 +649,11 @@ fn show_conn_detail(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, height: 
         for (c, loc) in &items {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                ui.add_sized([w_loc, 17.0], egui::Label::new(RichText::new(loc).small()).truncate());
-                ui.add_sized([w[0], 17.0], egui::Label::new(RichText::new(&c.peer_ip).monospace().small()).truncate());
-                ui.add_sized([w[1], 17.0], egui::Label::new(RichText::new(format!("{}", c.peer_port)).monospace().small()));
-                ui.add_sized([w[2], 17.0], egui::Label::new(RichText::new(rate_cell(c.tx_rate)).monospace().small().color(Color32::from_rgb(0xe5, 0xc0, 0x7b))));
-                ui.add_sized([w[2], 17.0], egui::Label::new(RichText::new(rate_cell(c.rx_rate)).monospace().small().color(Color32::from_rgb(0x23, 0xd1, 0x8b))));
+                let d0 = cell(ui, ws[0], 17.0, loc, false, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+                let d1 = cell(ui, ws[1], 17.0, &c.peer_ip, true, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+                cell(ui, ws[2], 17.0, &format!("{}", c.peer_port), true, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+                cell(ui, ws[3], 17.0, &rate_cell(c.tx_rate), true, Color32::from_rgb(0xe5, 0xc0, 0x7b));
+                cell(ui, ws[4], 17.0, &rate_cell(c.rx_rate), true, Color32::from_rgb(0x23, 0xd1, 0x8b));
             });
         }
     });
