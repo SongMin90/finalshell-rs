@@ -153,7 +153,6 @@ pub fn show(ui: &mut Ui, tab: &mut Tab) {
         _ => show_network(ui, tab, &snap, (avail_h - 8.0).max(160.0)),
     }
 
-    show_proc_detail(ui, tab);
 }
 
 /// 进程列表：表头点击排序、行双击看详情
@@ -216,8 +215,13 @@ fn show_processes(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h: f3
                 let resp = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     crate::ui::proc_icon::show(ui, &name);
-                    ui.add(
-                        egui::Label::new(RichText::new(truncate(&name, 24)).small()).sense(Sense::click()).truncate(),
+                    // 用 add_sized 把点击区扩到整个命令列，而不是只限文字宽度：
+                    // 否则点在名称旁边一点就没反应（双击很难命中）
+                    ui.add_sized(
+                        [w_cmd - 20.0, 18.0],
+                        egui::Label::new(RichText::new(truncate(&name, 24)).small())
+                            .sense(Sense::click())
+                            .truncate(),
                     )
                 }).inner;
                 let resp = resp.on_hover_text(format!("{}\n{}\n双击查看详情", name, p.command));
@@ -714,7 +718,12 @@ fn show_interfaces(ui: &mut Ui, snap: &MonitorSnapshot, list_h: f32) {
 }
 
 /// 进程详情窗口
-fn show_proc_detail(ui: &mut Ui, tab: &mut Tab) {
+/// 进程详情窗口。
+///
+/// 必须由 `App::render_dialogs` 对所有标签页调用，**不能**放在 `monitor_panel::show` 里：
+/// 面板只为「当前活动标签」渲染，一旦切走标签、或关掉监控栏（F3），
+/// 弹窗就会跟着消失，切回来才出现（用户反馈的「只有切换到标签才显示」）。
+pub fn show_proc_detail(ctx: &egui::Context, tab: &mut Tab) {
     let Some(detail) = &mut tab.proc_detail else { return };
     if let Some(rx) = &detail.rx {
         if let Ok(r) = rx.try_recv() {
@@ -727,7 +736,6 @@ fn show_proc_detail(ui: &mut Ui, tab: &mut Tab) {
         }
     }
 
-    let ctx = ui.ctx().clone();
     let pid = detail.pid;
     let mut open = true;
     let mut close = false;
@@ -735,7 +743,7 @@ fn show_proc_detail(ui: &mut Ui, tab: &mut Tab) {
         .open(&mut open)
         .resizable(true)
         .default_size([640.0, 480.0])
-        .show(&ctx, |ui| {
+        .show(ctx, |ui| {
             ui.label(RichText::new(format!("{}  (用户 {})", truncate(&detail.command, 80), detail.user)).strong());
             ui.separator();
             if detail.loading {

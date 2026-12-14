@@ -1085,6 +1085,11 @@ impl App {
     }
 
     fn render_dialogs(&mut self, ctx: &egui::Context) {
+        // 进程详情窗口：对所有标签页渲染，避免切标签/关监控栏后弹窗消失
+        for tab in &mut self.tabs {
+            monitor_panel::show_proc_detail(ctx, tab);
+        }
+
         // 连接编辑器
         if let Some(editor) = &mut self.conn_editor {
             let groups = self.store.groups();
