@@ -499,7 +499,7 @@ fn show_listen_table(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h:
                 // 命中测试会把悬停/点击判给文字而不是整行（表现为点不中行）
                 child.style_mut().interaction.selectable_labels = false;
                 let fg = if is_sel { Color32::WHITE } else { Color32::from_rgb(0xd4, 0xd4, 0xd4) };
-                let r0 = cell(&mut child, widths[0], 18.0, &if pid > 0 { format!("{pid}") } else { "-".into() }, true, fg);
+                cell(&mut child, widths[0], 18.0, &if pid > 0 { format!("{pid}") } else { "-".into() }, true, fg);
                 // 名称列：图标 + 进程名，同样固定宽度
                 let (nrect, _) = child.allocate_exact_size(egui::vec2(w_name, 18.0), Sense::hover());
                 let mut nc = child.new_child(
@@ -512,13 +512,13 @@ fn show_listen_table(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h:
                 nc.style_mut().interaction.selectable_labels = false;
                 crate::ui::proc_icon::show(&mut nc, &name);
                 nc.add(egui::Label::new(RichText::new(&name).small().color(fg)).truncate());
-                let r2 = cell(&mut child, widths[2], 18.0, &listen_ip, true, fg);
+                cell(&mut child, widths[2], 18.0, &listen_ip, true, fg);
                 cell(&mut child, widths[3], 18.0, &port_txt, true, fg);
                 cell(&mut child, widths[4], 18.0, &ipn, true, fg);
                 let cnt_color = if r.connections > 0 { Color32::from_rgb(0x23, 0xd1, 0x8b) } else { Color32::GRAY };
                 cell(&mut child, widths[5], 18.0, &cnt, true, cnt_color);
                 cell(&mut child, widths[6], 18.0, &tx, true, Color32::from_rgb(0xe5, 0xc0, 0x7b));
-                let r7 = cell(&mut child, widths[7], 18.0, &rx, true, Color32::from_rgb(0x23, 0xd1, 0x8b));
+                cell(&mut child, widths[7], 18.0, &rx, true, Color32::from_rgb(0x23, 0xd1, 0x8b));
             }
             let _ = resp.clone().on_hover_text(format!(
                 "{} (PID {})\n监听 {}{}\n{} 条连接\n单击查看连接明细",
@@ -649,8 +649,8 @@ fn show_conn_detail(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, height: 
         for (c, loc) in &items {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                let d0 = cell(ui, ws[0], 17.0, loc, false, Color32::from_rgb(0xd4, 0xd4, 0xd4));
-                let d1 = cell(ui, ws[1], 17.0, &c.peer_ip, true, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+                cell(ui, ws[0], 17.0, loc, false, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+                cell(ui, ws[1], 17.0, &c.peer_ip, true, Color32::from_rgb(0xd4, 0xd4, 0xd4));
                 cell(ui, ws[2], 17.0, &format!("{}", c.peer_port), true, Color32::from_rgb(0xd4, 0xd4, 0xd4));
                 cell(ui, ws[3], 17.0, &rate_cell(c.tx_rate), true, Color32::from_rgb(0xe5, 0xc0, 0x7b));
                 cell(ui, ws[4], 17.0, &rate_cell(c.rx_rate), true, Color32::from_rgb(0x23, 0xd1, 0x8b));
