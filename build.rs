@@ -29,6 +29,11 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".into());
 
+    // 小尺寸图标必须是传统 DIB 格式：PNG-in-ICO 虽然 shell 能读，
+    // 但任务管理器等走 LoadImage/PE 资源的路径对 PNG 兼容性差，
+    // 表现为「任务管理器里没图标」。这里提前报警，避免生成脚本被改回去。
+    check_ico_format(&icon);
+
     // rc 里路径统一用正斜杠，避免反斜杠被当成转义
     let ico = icon.to_string_lossy().replace('\\', "/");
     let (fv, pv) = version_quadruple(&version);
@@ -108,6 +113,32 @@ END
         }
         Ok(s) => println!("cargo:warning=资源编译失败（{s}），exe 将不带图标"),
         Err(e) => println!("cargo:warning=调用资源编译器失败（{e}），exe 将不带图标"),
+    }
+}
+
+/// 检查 ico 里的小尺寸条目是 DIB（而非 PNG）。
+/// 只告警不失败 —— 但这是「任务管理器没图标」的已知诱因。
+fn check_ico_format(path: &std::path::Path) {
+    let Ok(d) = std::fs::read(path) else { return };
+    if d.len() < 6 {
+        return;
+    }
+    let count = u16::from_le_bytes([d[4], d[5]]) as usize;
+    let mut png_small = Vec::new();
+    for i in 0..count {
+        let o = 6 + 16 * i;
+        if o + 16 > d.len() {
+            break;
+        }
+        let w = d[o] as usize;
+        let off = u32::from_le_bytes([d[o + 12], d[o + 13], d[o + 14], d[o + 15]]) as usize;
+        let px = if w == 0 { 256 } else { w };
+        if px <= 64 && off + 4 <= d.len() && d[off..off + 4] == [0x89, b'P', b'N', b'G'] {
+            png_small.push(px);
+        }
+    }
+    if !png_small.is_empty() {
+        println!("cargo:warning=assets/icon.ico 的 {png_small:?} 尺寸是 PNG 格式；建议改用 DIB/BMP（任务管理器等 LoadImage 路径对 PNG-in-ICO 兼容性差）");
     }
 }
 
