@@ -438,6 +438,137 @@ fn parse_names(text: &str) -> HashMap<u32, String> {
     map
 }
 
+/// macOS 采集脚本：lsof 一次列出所有 TCP 连接（监听 + 已建立），自带 PID 与进程名。
+pub const LISTEN_SCRIPT_DARWIN: &str = "echo ===DLSOF===; lsof -iTCP -nP 2>/dev/null; echo ===END===";
+
+/// 解析 macOS `lsof -iTCP -nP` 输出。
+///
+/// 行格式：
+///   COMMAND  PID  USER  FD TYPE DEVICE SIZE/OFF NODE NAME
+///   nginx    464 songm  9u IPv4 0x...  0t0      TCP *:8080 (LISTEN)
+///   nginx    464 songm 11u IPv4 0x...  0t0      TCP 127.0.0.1:8080->127.0.0.1:52273 (ESTABLISHED)
+pub fn parse_listen_darwin(stdout: &str) -> Vec<ListenEntry> {
+    let sec = parse_sections(stdout);
+    let text = sec.get("DLSOF").map(|s| s.as_str()).unwrap_or("");
+
+    let mut listeners: Vec<(u32, String, String, u16, bool)> = Vec::new();
+    let mut conns: Vec<(u32, u16, String, u16)> = Vec::new();
+    // pid → 进程名（lsof 每行都带 COMMAND，用于 "-" 行显示名字）
+    let mut names: HashMap<u32, String> = HashMap::new();
+
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 9 {
+            continue;
+        }
+        // 找 "TCP" 那一列，后面就是 NAME 和 (STATE)
+        let Some(tcp_i) = f.iter().position(|x| *x == "TCP") else { continue };
+        let Some(name) = f.get(tcp_i + 1) else { continue };
+        let state = f.get(tcp_i + 2).copied().unwrap_or("");
+        let Ok(pid) = f[1].parse::<u32>() else { continue };
+        let proc_name = f[0].to_string();
+        names.entry(pid).or_insert_with(|| proc_name.clone());
+
+        if state.starts_with("(LISTEN)") {
+            if let Some((host, port)) = split_lsof_addr(name) {
+                let (ip, ipv6) = normalize_ip(&host);
+                listeners.push((pid, proc_name, ip, port, ipv6));
+            }
+        } else if state.starts_with("(ESTABLISHED)") {
+            if let Some((local, peer)) = name.split_once("->") {
+                if let (Some((_, lport)), Some((phost, pport))) =
+                    (split_lsof_addr(local), split_lsof_addr(peer))
+                {
+                    let (pip, _) = normalize_ip(&phost);
+                    conns.push((pid, lport, pip, pport));
+                }
+            }
+        }
+    }
+
+    // 同一端口多进程持有（nginx master+worker 共享 socket）时只保留第一行，
+    // 与 Linux `ss -ltnp` 取首个持有者的行为一致
+    let mut rows: Vec<ListenEntry> = Vec::new();
+    let mut by_port: HashMap<u16, usize> = HashMap::new();
+    for (pid, name, ip, port, ipv6) in listeners {
+        if let Some(&i) = by_port.get(&port) {
+            let cur = &mut rows[i];
+            if cur.ipv6 && !ipv6 {
+                cur.listen_ip = ip;
+                cur.ipv6 = false;
+            }
+            continue;
+        }
+        by_port.insert(port, rows.len());
+        rows.push(ListenEntry {
+            pid,
+            name,
+            listen_ip: ip,
+            port,
+            ipv6,
+            ..Default::default()
+        });
+    }
+
+    let mut leftover: HashMap<u32, Vec<(u16, String, u16)>> = HashMap::new();
+    for (pid, local_port, peer_ip, peer_port) in conns {
+        match by_port.get(&local_port).copied() {
+            Some(ri) => {
+                let row = &mut rows[ri];
+                row.connections += 1;
+                row.conns.push(ConnDetail { peer_ip, peer_port, local_port, tx_rate: 0.0, rx_rate: 0.0 });
+            }
+            None => leftover.entry(pid).or_default().push((local_port, peer_ip, peer_port)),
+        }
+    }
+    for row in &mut rows {
+        let set: HashSet<&str> = row.conns.iter().map(|c| c.peer_ip.as_str()).collect();
+        row.peer_ips = set.len() as u32;
+    }
+
+    let mut extra: Vec<ListenEntry> = Vec::new();
+    for (pid, list) in leftover {
+        let name = rows
+            .iter()
+            .find(|r| r.pid == pid)
+            .map(|r| r.name.clone())
+            .or_else(|| names.get(&pid).cloned())
+            .unwrap_or_default();
+        let mut e = ListenEntry {
+            pid,
+            name,
+            listen_ip: "-".into(),
+            port: 0,
+            ..Default::default()
+        };
+        for (local_port, peer_ip, peer_port) in list {
+            e.connections += 1;
+            e.conns.push(ConnDetail { peer_ip, peer_port, local_port, tx_rate: 0.0, rx_rate: 0.0 });
+        }
+        let set: HashSet<&str> = e.conns.iter().map(|c| c.peer_ip.as_str()).collect();
+        e.peer_ips = set.len() as u32;
+        extra.push(e);
+    }
+    extra.sort_by(|a, b| b.connections.cmp(&a.connections).then(a.pid.cmp(&b.pid)));
+    rows.sort_by(|a, b| a.port.cmp(&b.port).then(a.pid.cmp(&b.pid)));
+    rows.extend(extra);
+    rows
+}
+
+/// lsof 的地址格式：`*:8080` / `127.0.0.1:22` / `[::1]:8080` / `localhost:22`
+fn split_lsof_addr(s: &str) -> Option<(String, u16)> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.trim_start_matches(':').parse().ok()?;
+        return Some((host.to_string(), port));
+    }
+    let (host, port) = s.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = if host == "*" || host.is_empty() { "0.0.0.0".to_string() } else { host.to_string() };
+    Some((host, port))
+}
+
 /// 解析 Windows 监听表（`netstat -ano -p tcp` + `tasklist /fo csv /nh`）。
 ///
 /// Windows 的 netstat 不提供每连接字节数，所以上传/下载恒为 0。
@@ -580,6 +711,26 @@ mod tests {
     use super::*;
 
     const REAL: &str = include_str!("../../tests/fixtures/net_listen_centos7.txt");
+
+    /// 真实 macOS `lsof -iTCP -nP` 输出（已脱敏）
+    const REAL_MAC: &str = include_str!("../../tests/fixtures/mac_lsof_darwin.txt");
+
+    #[test]
+    fn test_parse_darwin_listeners() {
+        let rows = parse_listen_darwin(REAL_MAC);
+        assert!(!rows.is_empty());
+        // nginx master 监听 8080-8083（worker 共享同一 socket，应去重）
+        let nginx: Vec<_> = rows.iter().filter(|r| r.port >= 8080 && r.port <= 8083).collect();
+        assert_eq!(nginx.len(), 4, "8080-8083 应各一行: {:?}", nginx.iter().map(|r| r.port).collect::<Vec<_>>());
+        assert!(nginx.iter().all(|r| r.name == "nginx" && r.pid == 464));
+        assert!(nginx.iter().all(|r| r.listen_ip == "0.0.0.0"));
+        // " *:8080 " 解析成 0.0.0.0:8080
+        assert!(rows.iter().any(|r| r.port == 20241 && r.listen_ip == "127.0.0.1"));
+        // ESTABLISHED 的行应被归到 "-" 行，并带上 lsof 给出的进程名
+        let dash: Vec<_> = rows.iter().filter(|r| r.port == 0).collect();
+        assert!(!dash.is_empty(), "应有 '-' 行");
+        assert!(dash.iter().any(|r| !r.name.is_empty()), "应带进程名");
+    }
 
     /// 真实 Windows Server 2008 R2 监听表（已脱敏）
     const REAL_WIN: &str = include_str!("../../tests/fixtures/win_listen_server2008.txt");

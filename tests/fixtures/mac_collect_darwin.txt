@@ -1,0 +1,61 @@
+===DCPU===
+Load Avg: 1.49, 1.46, 1.52 
+CPU usage: 1.65% user, 10.74% sys, 87.60% idle 
+===DMEM===
+17179869184
+Mach Virtual Memory Statistics: (page size of 4096 bytes)
+Pages free:                              973689.
+Pages active:                            965691.
+Pages inactive:                         1249026.
+Pages speculative:                       306629.
+Pages throttled:                              0.
+Pages wired down:                        577263.
+Pages purgeable:                         224634.
+"Translation faults":               36200761968.
+Pages copy-on-write:                  572630536.
+Pages zero filled:                  30087321008.
+Pages reactivated:                     16995422.
+Pages purged:                           5487458.
+File-backed pages:                      1623036.
+Anonymous pages:                         898310.
+Pages stored in compressor:              260905.
+Pages occupied by compressor:            121317.
+Decompressions:                         1440758.
+Compressions:                           6203101.
+Pageins:                               25331549.
+Pageouts:                                101893.
+Swapins:                                      0.
+Swapouts:                                     0.
+===DUP===
+{ sec = 1788166852, usec = 211966 } Mon Aug 31 17:00:52 2026
+===DPROC===
+     438
+===DTCP===
+7
+===DNET===
+Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0        16384 <Link#1>                      10555102     0 7922591806 10555102     0 7922591806     0
+lo0        16384 127           127.0.0.1       10555102     - 7922591806 10555102     - 7922591806     -
+lo0        16384 ::1/128     ::1               10555102     - 7922591806 10555102     - 7922591806     -
+lo0        16384 fe80::1%lo0 fe80:1::1         10555102     - 7922591806 10555102     - 7922591806     -
+gif0*      1280  <Link#2>                             0     0          0        0     0          0     0
+stf0*      1280  <Link#3>                             0     0          0        0     0          0     0
+XHC20*     0     <Link#4>                             0     0          0        0     0          0     0
+en0        1500  <Link#5>    a4:5e:60:d5:d7:65 124371981     0 43171357237 106684134     0 19655641863     0
+en0        1500  fe80::1821: fe80:5::1821:21c9 124371981     - 43171357237 106684134     - 19655641863     -
+en0        1500  192.168.50    192.168.50.107  124371981     - 43171357237 106684134     - 19655641863     -
+en1        1500  <Link#6>    82:17:00:42:0e:00        0     0          0        0     0          0     0
+en2        1500  <Link#7>    82:17:00:42:0e:01        0     0          0        0     0          0     0
+bridge0    1500  <Link#8>    82:17:00:42:0e:00        0     0          0        0     0          0     0
+p2p0       2304  <Link#9>    06:5e:60:d5:d7:65        0     0          0        0     0          0     0
+awdl0      1484  <Link#10>   ee:79:15:2e:7a:a7        0     0          0       40     0       7866     0
+awdl0      1484  fe80::ec79: fe80:a::ec79:15ff        0     -          0       40     -       7866     -
+llw0       1500  <Link#11>   ee:79:15:2e:7a:a7        0     0          0        0     0          0     0
+llw0       1500  fe80::ec79: fe80:b::ec79:15ff        0     -          0        0     -          0     -
+utun0      1380  <Link#12>                            0     0          0       49     0       7921     0
+utun0      1380  fe80::654c: fe80:c::654c:9f1d        0     -          0       49     -       7921     -
+utun1      2000  <Link#13>                            0     0          0       49     0       7921     0
+utun1      2000  fe80::f10:8 fe80:d::f10:8d8f:        0     -          0       49     -       7921     -
+utun2      1000  <Link#14>                            0     0          0       49     0       7921     0
+utun2      1000  fe80::ce81: fe80:e::ce81:b1c:        0     -          0       49     -       7921     -
+===END===

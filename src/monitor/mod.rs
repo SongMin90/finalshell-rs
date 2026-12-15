@@ -235,6 +235,37 @@ const INFO_SCRIPT_WIN: &str = "\
  ipconfig & \
  echo ===END===";
 
+// ───────────────────────── macOS (Darwin) ─────────────────────────
+//
+// macOS 没有 /proc，Linux 那套脚本会全部静默失败（表现为监控全空）。
+// 用 BSD 工具采集：top / vm_stat / sysctl / netstat / ps / df / lsof。
+
+/// 一次性采样（macOS）。网络字节数是累计值，交给 Rust 侧差分。
+const COLLECT_SCRIPT_DARWIN: &str = "\
+ echo ===DCPU===; top -l 1 -n 0 | grep -E '^(CPU usage|Load Avg)'; \
+ echo ===DMEM===; sysctl -n hw.memsize; vm_stat; \
+ echo ===DUP===; sysctl -n kern.boottime; \
+ echo ===DPROC===; ps -axo pid= | wc -l; \
+ echo ===DTCP===; netstat -an -p tcp | grep -c ESTABLISHED; \
+ echo ===DNET===; netstat -ibn; \
+ echo ===END===";
+
+/// 静态信息（macOS）
+const INFO_SCRIPT_DARWIN: &str = "\
+ echo ===HOST===; hostname; \
+ echo ===DOS===; sw_vers; \
+ echo ===KERNEL===; uname -r; \
+ echo ===CPUMODEL===; sysctl -n machdep.cpu.brand_string; \
+ echo ===CORES===; sysctl -n hw.ncpu; \
+ echo ===IPADDR===; ifconfig; \
+ echo ===END===";
+
+/// 进程列表（macOS）：输出格式与 Linux `ps -eo` 一致，可复用 parse_processes
+const PROC_SCRIPT_DARWIN: &str = "ps -axo pid,user,pcpu,pmem,rss,args -r";
+
+/// 磁盘分区（macOS）：`df -Pk` 与 Linux 的 `df -P -B1` 列一致，只是单位 KB
+const DISK_SCRIPT_DARWIN: &str = "df -Pk";
+
 /// 进程列表（Windows）。
 ///
 /// 两段拼起来：
@@ -272,10 +303,12 @@ fn parse_cpu_line(line: &str) -> Option<(u64, u64)> {
 /// 采集目标的操作系统类别（决定用哪套脚本）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsKind {
-    /// Linux / Unix：读 /proc、ps、df
+    /// Linux：读 /proc、ps、df
     Posix,
     /// Windows：wmic / netstat / tasklist
     Windows,
+    /// macOS (Darwin)：没有 /proc，用 top / vm_stat / sysctl / netsat / ifconfig
+    Darwin,
 }
 
 /// 监控采集器（持有上一次的原始计数用于差分）
@@ -329,9 +362,196 @@ impl MonitorCollector {
 
     /// 探测目标 OS：`%OS%` 在 cmd 里展开为 Windows_NT；POSIX shell 保持字面量。
     async fn detect_os(session: &Arc<SessionHandle>) -> OsKind {
-        match session.exec_async("echo FSR_OS_%OS%", 10).await {
+        match session.exec_async("echo FSR_OS_%OS%; uname -s", 10).await {
+            // Windows cmd：%OS% 展开为 Windows_NT（`;` 后面是普通文本，不影响判断）
             Ok(o) if o.stdout.contains("FSR_OS_Windows_NT") => OsKind::Windows,
+            // macOS 的 uname -s 是 Darwin；Linux 是 Linux
+            Ok(o) if o.stdout.contains("Darwin") => OsKind::Darwin,
             _ => OsKind::Posix,
+        }
+    }
+
+    /// 解析 macOS 采样段，填充 `sample`
+    fn parse_darwin_sample(
+        &mut self,
+        sections: &std::collections::HashMap<String, String>,
+        elapsed: f64,
+        sample: &mut MonitorSample,
+    ) {
+        // CPU：top -l 1 输出 "CPU usage: 3.90% user, 11.71% sys, 84.37% idle"
+        if let Some(sec) = sections.get("DCPU") {
+            let toks: Vec<&str> = sec.split_whitespace().collect();
+            for i in 1..toks.len() {
+                if toks[i].starts_with("idle") {
+                    if let Ok(idle) = toks[i - 1].trim_end_matches('%').parse::<f64>() {
+                        sample.cpu = (100.0 - idle).clamp(0.0, 100.0);
+                    }
+                }
+            }
+            // 负载：top 的 "Load Avg: 1.64, 1.87, 1.71"
+            if let Some(p) = sec.find("Load Avg:") {
+                let vals: Vec<f64> = sec[p + "Load Avg:".len()..]
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<f64>().ok())
+                    .collect();
+                if vals.len() >= 3 {
+                    sample.load1 = vals[0];
+                    sample.load5 = vals[1];
+                    sample.load15 = vals[2];
+                }
+            }
+        }
+
+        // 内存：hw.memsize（总字节） + vm_stat（页统计）
+        if let Some(sec) = sections.get("DMEM") {
+            let mut total = 0u64;
+            let mut page = 4096u64;
+            let (mut active, mut wired, mut comp) = (0u64, 0u64, 0u64);
+            for line in sec.lines() {
+                let t = line.trim();
+                if let Some(p) = t.find("page size of ") {
+                    let rest = &t[p + "page size of ".len()..];
+                    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(v) = num.parse() {
+                        page = v;
+                    }
+                } else if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                    // sysctl -n hw.memsize 那一行
+                    total = t.parse().unwrap_or(0);
+                }
+                let num = |prefix: &str| -> Option<u64> {
+                    t.strip_prefix(prefix)?
+                        .trim()
+                        .trim_end_matches('.')
+                        .parse::<u64>()
+                        .ok()
+                };
+                if let Some(v) = num("Pages active:") {
+                    active = v;
+                } else if let Some(v) = num("Pages wired down:") {
+                    wired = v;
+                } else if let Some(v) = num("Pages occupied by compressor:") {
+                    comp = v;
+                }
+            }
+            if total > 0 {
+                // 已用 ≈ active + wired + compressor（macOS 上 inactive 算可回收）
+                let used = ((active + wired + comp) * page).min(total);
+                sample.mem_total = total;
+                sample.mem_used = used;
+                sample.mem = used as f64 / total as f64 * 100.0;
+            }
+        }
+
+        // uptime：sysctl -n kern.boottime → "{ sec = 1788166852, usec = ... }"
+        if let Some(sec) = sections.get("DUP") {
+            if let Some(p) = sec.find("sec = ") {
+                let rest = &sec[p + 6..];
+                let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(boot) = num.parse::<i64>() {
+                    let now = chrono::Utc::now().timestamp();
+                    sample.uptime = (now - boot).max(0) as f64;
+                }
+            }
+        }
+
+        if let Some(sec) = sections.get("DPROC") {
+            sample.proc_count = sec.trim().parse().unwrap_or(0);
+        }
+        if let Some(sec) = sections.get("DTCP") {
+            sample.tcp_count = sec.trim().parse().unwrap_or(0);
+        }
+
+        // 网络：netstat -ibn，取 <Link#N> 行（每个接口一行，累计字节）
+        if let Some(sec) = sections.get("DNET") {
+            let mut rx = 0u64;
+            let mut tx = 0u64;
+            let mut ifaces = Vec::new();
+            let mut cur_map = std::collections::HashMap::new();
+            for line in sec.lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                // 行尾固定 7 个数字：Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+                // （en0 这类行中间还有 MAC 地址列，不能按固定下标取）
+                if f.len() < 9 || !f[2].starts_with("<Link") {
+                    continue;
+                }
+                let name = f[0].trim_end_matches('*');
+                if name.starts_with("lo") {
+                    continue;
+                }
+                let n = f.len();
+                let (ipkts, ibytes) = match (f[n - 7].parse::<u64>(), f[n - 5].parse::<u64>()) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => continue,
+                };
+                let (opkts, obytes) = match (f[n - 4].parse::<u64>(), f[n - 2].parse::<u64>()) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => continue,
+                };
+                rx += ibytes;
+                tx += obytes;
+                let (prx, ptx) = self.prev_ifaces.get(name).copied().unwrap_or((ibytes, obytes));
+                ifaces.push(NetInterface {
+                    name: name.to_string(),
+                    rx_rate: ibytes.saturating_sub(prx) as f64 / elapsed,
+                    tx_rate: obytes.saturating_sub(ptx) as f64 / elapsed,
+                    rx_total: ibytes,
+                    tx_total: obytes,
+                    rx_packets: ipkts,
+                    tx_packets: opkts,
+                    addr: self.iface_addrs.get(name).cloned().unwrap_or_default(),
+                    ..Default::default()
+                });
+                cur_map.insert(name.to_string(), (ibytes, obytes));
+            }
+            if let Some((prx, ptx)) = self.prev_net {
+                sample.net_rx = rx.saturating_sub(prx) as f64 / elapsed;
+                sample.net_tx = tx.saturating_sub(ptx) as f64 / elapsed;
+            }
+            self.prev_net = Some((rx, tx));
+            self.prev_ifaces = cur_map;
+            ifaces.sort_by(|a, b| b.rx_rate.partial_cmp(&a.rx_rate).unwrap_or(std::cmp::Ordering::Equal));
+            self.history.interfaces = ifaces;
+        }
+    }
+
+    /// 加载 macOS 静态信息
+    async fn load_info_darwin(&mut self, session: &Arc<SessionHandle>) {
+        let Ok(info) = session.exec_async(INFO_SCRIPT_DARWIN, 15).await else { return };
+        let sec = parse_sections(&info.stdout);
+        self.history.hostname = sec.get("HOST").map(|s| s.trim().to_string()).unwrap_or_default();
+        // sw_vers: ProductName / ProductVersion / BuildVersion
+        let mut prod = String::new();
+        let mut ver = String::new();
+        if let Some(os_sec) = sec.get("DOS") {
+            for line in os_sec.lines() {
+                if let Some(v) = line.trim().strip_prefix("ProductName:") {
+                    prod = v.trim().to_string();
+                } else if let Some(v) = line.trim().strip_prefix("ProductVersion:") {
+                    ver = v.trim().to_string();
+                }
+            }
+        }
+        self.history.os = if prod.is_empty() {
+            "macOS".to_string()
+        } else if ver.is_empty() {
+            prod
+        } else {
+            format!("{prod} {ver}")
+        };
+        self.history.kernel = sec.get("KERNEL").map(|s| s.trim().to_string()).unwrap_or_default();
+        self.history.cpu_model = sec.get("CPUMODEL").map(|s| s.trim().to_string()).unwrap_or_default();
+        self.history.cpu_cores_count = sec.get("CORES").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        if let Some(ip_sec) = sec.get("IPADDR") {
+            self.iface_addrs = parse_ifconfig(ip_sec);
+            for i in &mut self.history.interfaces {
+                if let Some(a) = self.iface_addrs.get(&i.name) {
+                    i.addr = a.clone();
+                }
+            }
         }
     }
 
@@ -490,11 +710,13 @@ impl MonitorCollector {
         if self.os_kind.is_none() {
             self.os_kind = Some(Self::detect_os(session).await);
         }
-        let windows = self.os_kind == Some(OsKind::Windows);
-        let (script, timeout) = if windows {
-            (COLLECT_SCRIPT_WIN, 40)
-        } else {
-            (COLLECT_SCRIPT, 8)
+        let os = self.os_kind.unwrap_or(OsKind::Posix);
+        let windows = os == OsKind::Windows;
+        let darwin = os == OsKind::Darwin;
+        let (script, timeout) = match os {
+            OsKind::Windows => (COLLECT_SCRIPT_WIN, 40),
+            OsKind::Darwin => (COLLECT_SCRIPT_DARWIN, 20),
+            OsKind::Posix => (COLLECT_SCRIPT, 8),
         };
         let result = session.exec_async(script, timeout).await;
         let outcome = match result {
@@ -674,6 +896,10 @@ impl MonitorCollector {
         if windows {
             self.parse_windows_sample(&sections, elapsed, &mut sample);
         }
+        // ── macOS 分支（段名带 D 前缀）
+        if darwin {
+            self.parse_darwin_sample(&sections, elapsed, &mut sample);
+        }
 
         self.prev_time = Some(now);
         self.history.push(sample);
@@ -685,6 +911,8 @@ impl MonitorCollector {
             self.info_loaded = true;
             if windows {
                 self.load_info_windows(session).await;
+            } else if darwin {
+                self.load_info_darwin(session).await;
             } else if let Ok(info) = session.exec_async(INFO_SCRIPT, 8).await {
                 let sec = parse_sections(&info.stdout);
                 self.history.hostname = sec.get("HOST").map(|s| s.trim().to_string()).unwrap_or_default();
@@ -715,6 +943,12 @@ impl MonitorCollector {
 
     /// 采集进程列表
     pub async fn collect_processes(&mut self, session: &Arc<SessionHandle>) {
+        if self.os_kind == Some(OsKind::Darwin) {
+            if let Ok(o) = session.exec_async(PROC_SCRIPT_DARWIN, 15).await {
+                self.history.processes = parse_processes(&o.stdout);
+            }
+            return;
+        }
         if self.os_kind == Some(OsKind::Windows) {
             // PerfFormattedData 的性能计数器需要「上一次采样点」才给出非零百分比，
             // 首次查询几乎全是 0，所以先热身一次（结果丢弃）。
@@ -737,6 +971,12 @@ impl MonitorCollector {
 
     /// 采集网络监听表（监听套接字 + 连接数 + 每进程 TCP 速率）
     pub async fn collect_listeners(&mut self, session: &Arc<SessionHandle>) {
+        if self.os_kind == Some(OsKind::Darwin) {
+            let Ok(o) = session.exec_async(net_listen::LISTEN_SCRIPT_DARWIN, 20).await else { return };
+            self.history.listeners = net_listen::parse_listen_darwin(&o.stdout);
+            self.prev_listen_time = Some(Instant::now());
+            return;
+        }
         if self.os_kind == Some(OsKind::Windows) {
             let Ok(o) = session.exec_async(net_listen::LISTEN_SCRIPT_WIN, 20).await else { return };
             self.history.listeners = net_listen::parse_listen_windows(&o.stdout);
@@ -765,6 +1005,12 @@ impl MonitorCollector {
 
     /// 采集磁盘分区
     pub async fn collect_disks(&mut self, session: &Arc<SessionHandle>) {
+        if self.os_kind == Some(OsKind::Darwin) {
+            if let Ok(o) = session.exec_async(DISK_SCRIPT_DARWIN, 15).await {
+                self.history.disks = parse_disks_darwin(&o.stdout);
+            }
+            return;
+        }
         if self.os_kind == Some(OsKind::Windows) {
             if let Ok(o) = session.exec_async(DISK_SCRIPT_WIN, 15).await {
                 self.history.disks = parse_disks_windows(&o.stdout);
@@ -796,9 +1042,12 @@ impl MonitorCollector {
 }
 
 /// 采集单个进程详情：基本信息 + 状态 + 完整命令行 + IO + 连接。
-pub async fn collect_process_detail(session: &Arc<SessionHandle>, pid: u32, windows: bool) -> anyhow::Result<String> {
-    if windows {
+pub async fn collect_process_detail(session: &Arc<SessionHandle>, pid: u32, os: &str) -> anyhow::Result<String> {
+    if os.contains("Windows") {
         return collect_process_detail_windows(session, pid).await;
+    }
+    if os.contains("macOS") || os.contains("Darwin") {
+        return collect_process_detail_darwin(session, pid).await;
     }
     let script = format!(
         r#"P={pid}
@@ -825,6 +1074,78 @@ echo '=== 网络连接(前20) ==='
         anyhow::bail!("{}", if o.stderr.trim().is_empty() { "无输出（进程可能已退出或权限不足）" } else { o.stderr.trim() });
     }
     Ok(o.stdout)
+}
+
+/// macOS 进程详情：ps 取状态 + lsof 取网络与工作目录（macOS 没有 /proc）。
+async fn collect_process_detail_darwin(session: &Arc<SessionHandle>, pid: u32) -> anyhow::Result<String> {
+    let script = format!(
+        "echo ===PS===; ps -p {pid} -o pid,ppid,user,pcpu,pmem,rss,vsz,etime,stat,args; \
+         echo ===NET===; lsof -a -p {pid} -iTCP -nP 2>/dev/null | head -20; \
+         echo ===CWD===; lsof -a -p {pid} -d cwd -Fn 2>/dev/null | head -3; \
+         echo ===END==="
+    );
+    let o = session.exec_async(&script, 20).await?;
+    let sec = parse_sections(&o.stdout);
+
+    let ps = sec.get("PS").map(|s| s.as_str()).unwrap_or("");
+    let mut lines = ps.lines().filter(|l| !l.trim().is_empty());
+    let Some(_header) = lines.next() else {
+        anyhow::bail!("进程 {pid} 不存在（可能已退出）");
+    };
+    let Some(row) = lines.next() else {
+        anyhow::bail!("进程 {pid} 不存在（可能已退出）");
+    };
+    let f: Vec<&str> = row.split_whitespace().collect();
+    if f.len() < 10 {
+        anyhow::bail!("进程 {pid} 不存在（可能已退出）");
+    }
+    let cmd = f[9..].join(" ");
+    let rss_kb: u64 = f[5].parse().unwrap_or(0);
+
+    let mut out = String::new();
+    out.push_str("=== 基本信息 ===\n");
+    out.push_str(&format!("PID        : {}\n", f[0]));
+    out.push_str(&format!("父进程     : {}\n", f[1]));
+    out.push_str(&format!("用户       : {}\n", f[2]));
+    out.push_str(&format!("CPU        : {}%\n", f[3]));
+    out.push_str(&format!("内存       : {}%\n", f[4]));
+    out.push_str(&format!("RSS        : {}\n", crate::sftp::human_size(rss_kb * 1024)));
+    out.push_str(&format!("VSZ        : {}\n", crate::sftp::human_size(f[6].parse::<u64>().unwrap_or(0))));
+    out.push_str(&format!("运行时长   : {}\n", f[7]));
+    out.push_str(&format!("状态       : {}\n", f[8]));
+
+    out.push_str("\n=== 完整命令行 ===\n");
+    out.push_str(&format!("{cmd}\n"));
+
+    out.push_str("\n=== 当前目录 ===\n");
+    let cwd = sec
+        .get("CWD")
+        .and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("n/").map(|v| format!("/{v}"))))
+        .unwrap_or_else(|| "（无）".into());
+    out.push_str(&format!("{cwd}\n"));
+
+    out.push_str("\n=== 网络连接 ===\n");
+    let net = sec.get("NET").map(|s| s.as_str()).unwrap_or("");
+    let mut n = 0;
+    for line in net.lines().skip(1) {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // 只保留带 TCP 的行
+        if let Some(i) = t.find("TCP ") {
+            out.push_str(t[i..].trim());
+            out.push('\n');
+            n += 1;
+            if n >= 20 {
+                break;
+            }
+        }
+    }
+    if n == 0 {
+        out.push_str("（无）\n");
+    }
+    Ok(out)
 }
 
 /// Windows 进程详情：wmic 取属性 + GetOwner（WMI 方法调用）+ netstat 筛本 pid。
@@ -1079,6 +1400,72 @@ fn parse_disks_windows(stdout: &str) -> Vec<DiskInfo> {
     disks
 }
 
+/// 解析 macOS `df -Pk` 输出（列同 Linux `df -P -B1`，单位是 1K 块）。
+fn parse_disks_darwin(stdout: &str) -> Vec<DiskInfo> {
+    let mut disks = Vec::new();
+    for line in stdout.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 6 {
+            continue;
+        }
+        let fs = f[0];
+        if fs.starts_with("devfs") || fs.starts_with("map ") || fs == "//" {
+            continue;
+        }
+        let (Ok(blocks), Ok(used_k)) = (f[1].parse::<u64>(), f[2].parse::<u64>()) else { continue };
+        let (Ok(avail_k), Ok(pct)) = (f[3].parse::<u64>(), f[4].trim_end_matches('%').parse::<f64>()) else { continue };
+        if blocks == 0 {
+            continue;
+        }
+        // 挂载点可能带空格（如 "/System/Volumes/Data"），从第 6 列起拼回去
+        let mount = f[5..].join(" ");
+        disks.push(DiskInfo {
+            filesystem: fs.rsplit('/').next().unwrap_or(fs).to_string(),
+            mount,
+            total: blocks * 1024,
+            used: used_k * 1024,
+            avail: avail_k * 1024,
+            percent: pct,
+        });
+    }
+    disks
+}
+
+/// 解析 macOS `ifconfig` 输出 → { 接口名: IPv4/前缀长度 }。
+/// 形如：
+///   en0: flags=8863<UP,BROADCAST,...> mtu 1500
+///       inet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
+fn parse_ifconfig(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut cur: Option<String> = None;
+    for line in text.lines() {
+        if !line.starts_with([' ', '\t']) {
+            // 接口头行：en0: flags=...
+            if let Some((name, _)) = line.split_once(':') {
+                cur = Some(name.trim().to_string());
+            }
+            continue;
+        }
+        let t = line.trim();
+        if let (Some(name), Some(rest)) = (&cur, t.strip_prefix("inet ")) {
+            let mut it = rest.split_whitespace();
+            let ip = it.next().unwrap_or("");
+            let mut bits: u32 = 32;
+            if let Some(idx) = rest.find("netmask ") {
+                let hex = rest[idx + 8..].split_whitespace().next().unwrap_or("");
+                if let Ok(v) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) {
+                    bits = v.count_ones();
+                }
+            }
+            let _ = it;
+            if !ip.is_empty() && !map.contains_key(name) {
+                map.insert(name.clone(), format!("{ip}/{bits}"));
+            }
+        }
+    }
+    map
+}
+
 /// 解析 `ipconfig` 输出 → { 适配器名: IPv4/CIDR }。
 ///
 /// 注意 ipconfig 里 `IPv4 Address` 在 `Subnet Mask` **之前**，
@@ -1270,6 +1657,61 @@ pub fn spawn_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 真实 macOS 12 采集输出（已脱敏）
+    const MAC_COLLECT: &str = include_str!("../../tests/fixtures/mac_collect_darwin.txt");
+
+    #[test]
+    fn test_parse_darwin_sample() {
+        let sec = parse_sections(MAC_COLLECT);
+        for k in ["DCPU", "DMEM", "DUP", "DPROC", "DTCP", "DNET"] {
+            assert!(sec.contains_key(k), "缺少段 {k}");
+        }
+
+        // 用真实的 collect 结果跑一遍解析（构造一个 Collector）
+        let mut c = MonitorCollector::new(4);
+        let mut sample = MonitorSample::default();
+        c.parse_darwin_sample(&sec, 1.0, &mut sample);
+        assert!(sample.cpu > 0.0 && sample.cpu <= 100.0, "CPU 应在 0-100: {}", sample.cpu);
+        assert_eq!(sample.mem_total, 17179869184, "16 GB");
+        assert!(sample.mem_used > 0 && sample.mem_used < sample.mem_total);
+        assert!(sample.load1 > 0.0 || sample.load5 > 0.0, "应解析出负载");
+        assert!(sample.proc_count > 100, "进程数: {}", sample.proc_count);
+        // en0 必须出现且有字节数（不能被 lo0 那种空 Address 行格式带偏）
+        let en0 = c.history.interfaces.iter().find(|i| i.name == "en0").expect("应有 en0");
+        assert!(en0.rx_total > 0 && en0.tx_total > 0, "en0 字节数应非零");
+        assert!(en0.rx_packets > 0);
+        assert!(c.history.interfaces.iter().all(|i| !i.name.starts_with("lo")));
+    }
+
+    #[test]
+    fn test_parse_disks_darwin() {
+        let out = "Filesystem     1024-blocks     Used Available Capacity  Mounted on\n\
+/dev/disk1s5s1   244912536 15056848 137724364    10%    /\n\
+devfs                  189      189         0   100%    /dev\n\
+/dev/disk1s1     244912536 89500000 137724364    40%    /System/Volumes/Data\n";
+        let disks = parse_disks_darwin(out);
+        assert_eq!(disks.len(), 2, "devfs 应被过滤: {disks:?}");
+        assert_eq!(disks[0].mount, "/");
+        assert_eq!(disks[0].filesystem, "disk1s5s1");
+        assert_eq!(disks[0].total, 244912536 * 1024);
+        assert_eq!(disks[0].avail, 137724364 * 1024);
+        assert!((disks[0].percent - 10.0).abs() < 0.01);
+        assert_eq!(disks[1].mount, "/System/Volumes/Data");
+    }
+
+    #[test]
+    fn test_parse_ifconfig_darwin() {
+        let text = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\
+\tinet 127.0.0.1 netmask 0xff000000 \n\
+\tinet6 ::1 prefixlen 128 \n\
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING> mtu 1500\n\
+\toptions=400<CHANNEL_IO>\n\
+\tinet 192.168.50.107 netmask 0xffffff00 broadcast 192.168.50.255\n";
+        let map = parse_ifconfig(text);
+        assert_eq!(map.get("lo0").map(|s| s.as_str()), Some("127.0.0.1/8"));
+        assert_eq!(map.get("en0").map(|s| s.as_str()), Some("192.168.50.107/24"));
+    }
 
     /// 真实 Windows Server 2008 R2 采集输出（已脱敏：公网 IP → RFC5737）
     const WIN_COLLECT: &str = include_str!("../../tests/fixtures/win_collect_server2008.txt");

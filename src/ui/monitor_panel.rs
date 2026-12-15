@@ -252,12 +252,12 @@ fn show_processes(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h: f3
     });
 
     if let Some((pid, command, user)) = open_detail {
-        let is_win = snap.os.contains("Windows");
+        let os_hint = snap.os.clone();
         let rx = if let (TabKind::Ssh { session, .. }, Some(rt)) = (&tab.kind, &tab.async_runtime) {
             let (tx, rx) = std::sync::mpsc::channel();
             let sess = session.clone();
             rt.spawn(async move {
-                let r = crate::monitor::collect_process_detail(&sess, pid, is_win).await;
+                let r = crate::monitor::collect_process_detail(&sess, pid, &os_hint).await;
                 let _ = tx.send(r);
             });
             Some(rx)

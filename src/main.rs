@@ -233,9 +233,9 @@ fn dump_proc_cli(target: &str, pid: u32) -> anyhow::Result<()> {
 
     let mut c = monitor::MonitorCollector::new(8);
     rt.block_on(c.collect(&session));
-    let is_win = c.os_kind() == Some(monitor::OsKind::Windows);
     println!("[连接] {} | OS 类别: {:?}", profile.name, c.os_kind());
-    let text = rt.block_on(monitor::collect_process_detail(&session, pid, is_win))?;
+    let os_hint = c.history.os.clone();
+    let text = rt.block_on(monitor::collect_process_detail(&session, pid, &os_hint))?;
     println!("\n{text}");
     session.send(ssh::SessionCmd::Disconnect);
     std::thread::sleep(Duration::from_millis(300));

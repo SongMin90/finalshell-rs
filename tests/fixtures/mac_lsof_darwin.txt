@@ -1,0 +1,22 @@
+===DLSOF===
+COMMAND     PID  USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+nginx       464 songm    9u  IPv4 0xc3786789d5289fdb      0t0  TCP *:8080 (LISTEN)
+nginx       464 songm   10u  IPv4 0xc3786789d5288a8b      0t0  TCP *:8081 (LISTEN)
+nginx       464 songm   14u  IPv4 0xc3786789d527ba8b      0t0  TCP *:8082 (LISTEN)
+nginx       464 songm   15u  IPv4 0xc3786789d5b57a8b      0t0  TCP *:8083 (LISTEN)
+AweSun_De   603 songm    7u  IPv4 0xc3786789d5273fdb      0t0  TCP 127.0.0.1:61157->127.0.0.1:16067 (ESTABLISHED)
+cloudflar  6188 songm    9u  IPv4 0xc3786789d5dc8533      0t0  TCP 127.0.0.1:20241 (LISTEN)
+xray      32588 songm    4u  IPv4 0xc3786789d5d74fdb      0t0  TCP 127.0.0.1:8102 (LISTEN)
+xray      32588 songm    5u  IPv4 0xc3786789d5df5533      0t0  TCP 127.0.0.1:10810 (LISTEN)
+sing-box  36030 songm    7u  IPv4 0xc3786789d5bd2fdb      0t0  TCP *:8100 (LISTEN)
+sing-box  36030 songm    8u  IPv4 0xc3786789d5aa4fdb      0t0  TCP 127.0.0.1:10808 (LISTEN)
+node      74926 songm   15u  IPv4 0xc3786789d5b33fdb      0t0  TCP 127.0.0.1:8090 (LISTEN)
+ssh       88871 songm    3u  IPv4 0xc3786789d528fa8b      0t0  TCP 192.168.50.107:52135->172.16.20.21:22 (ESTABLISHED)
+ssh       88871 songm    4u  IPv4 0xc3786789d5dc7a8b      0t0  TCP 127.0.0.1:52295->127.0.0.1:22 (ESTABLISHED)
+nginx     95820 songm    9u  IPv4 0xc3786789d5289fdb      0t0  TCP *:8080 (LISTEN)
+nginx     95820 songm   10u  IPv4 0xc3786789d5288a8b      0t0  TCP *:8081 (LISTEN)
+nginx     95820 songm   14u  IPv4 0xc3786789d527ba8b      0t0  TCP *:8082 (LISTEN)
+nginx     95820 songm   15u  IPv4 0xc3786789d5b57a8b      0t0  TCP *:8083 (LISTEN)
+sshd      96104 songm    4u  IPv4 0xc3786789d5bd1a8b      0t0  TCP 127.0.0.1:22->127.0.0.1:52295 (ESTABLISHED)
+sshd      96104 songm    5u  IPv4 0xc3786789d5bd1a8b      0t0  TCP 127.0.0.1:22->127.0.0.1:52295 (ESTABLISHED)
+===END===
