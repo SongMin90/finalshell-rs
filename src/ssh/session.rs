@@ -498,8 +498,24 @@ async fn authenticate(handle: &mut Handle<SshHandler>, rt: &Arc<SessionRuntime>)
                 None => bail!("用户取消认证"),
             }
         };
-        if let Ok(AuthResult::Success) = handle.authenticate_password(&user, &password).await {
-            return Ok(());
+        match handle.authenticate_password(&user, &password).await {
+            Ok(AuthResult::Success) => return Ok(()),
+            Ok(AuthResult::Failure { remaining_methods, .. }) => {
+                // 服务器压根不支持密码/键盘交互认证时，别再弹「密码错误」让人白输一遍
+                let can_password = remaining_methods.contains(&russh::MethodKind::Password)
+                    || remaining_methods.contains(&russh::MethodKind::KeyboardInteractive);
+                if !can_password {
+                    let allowed: Vec<&str> = remaining_methods
+                        .iter()
+                        .map(|m| <&'static str>::from(m))
+                        .collect();
+                    bail!(
+                        "服务器不接受密码认证（只允许: {}）—— 请改用公钥/私钥登录，或在该机上开启密码认证",
+                        allowed.join(", ")
+                    );
+                }
+            }
+            Err(_) => {}
         }
         if let Some(p) = prompt_password(rt, "密码错误，请重新输入").await? {
             if let Ok(AuthResult::Success) = handle.authenticate_password(&user, &p).await {

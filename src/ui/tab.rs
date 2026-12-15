@@ -464,6 +464,13 @@ impl Tab {
         for ev in events {
             match ev {
                 SessionEvent::State(s) => {
+                    // 认证失败等已经给出了明确原因；随后释放句柄触发的
+                    // Disconnected("连接错误: Disconnected") 不该把它覆盖掉
+                    let keep_failed = matches!(&s, SessionState::Disconnected(_))
+                        && matches!(self.ssh_state(), Some(SessionState::Failed(_)));
+                    if keep_failed {
+                        continue;
+                    }
                     let connected = s.is_connected();
                     let label = s.label();
                     if let TabKind::Ssh { state, .. } = &mut self.kind {
