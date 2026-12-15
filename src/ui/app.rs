@@ -726,13 +726,16 @@ impl App {
             }
         }
         // 认证提示
-        if let Some(prompt) = tab.auth_prompt() {
-            let kind = prompt.kind.clone();
-            let message = prompt.message.clone();
-            let prompts = prompt.prompts.clone();
-            let mut password = String::new();
-            let mut responses: Vec<String> = prompts.iter().map(|_| String::new()).collect();
-            let mut save = false;
+        // 注意：输入缓冲必须用 tab 上的字段（跨帧保留），不能在渲染函数里新建 String，
+        // 否则每帧被重置为空串，用户输入的文字下一帧就消失了（「输不了密码」）。
+        if tab.auth_prompt().is_some() {
+            let (kind, message, prompts) = {
+                let p = tab.auth_prompt().as_ref().unwrap();
+                (p.kind.clone(), p.message.clone(), p.prompts.clone())
+            };
+            if tab.auth_responses.len() != prompts.len() {
+                tab.auth_responses = vec![String::new(); prompts.len()];
+            }
             let mut ok = false;
             let mut cancel = false;
             egui::Window::new("认证")
@@ -746,19 +749,38 @@ impl App {
                         crate::ssh::AuthPromptKind::Password | crate::ssh::AuthPromptKind::KeyPassphrase => {
                             ui.horizontal(|ui| {
                                 ui.label(if kind == crate::ssh::AuthPromptKind::Password { "密码:" } else { "口令:" });
-                                let resp = ui.add(egui::TextEdit::singleline(&mut password).password(true).desired_width(250.0));
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut tab.auth_input)
+                                        .password(true)
+                                        .desired_width(250.0),
+                                );
                                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                     ok = true;
                                 }
-                                resp.request_focus();
+                                // 只在没有其它控件持有焦点时抢焦点，避免每帧抢走
+                                // 复选框的焦点（否则「保存密码」点不了/状态乱跳）
+                                let any_focus = ui.memory(|m| m.focused().is_some());
+                                if !any_focus {
+                                    resp.request_focus();
+                                }
                             });
-                            ui.checkbox(&mut save, "保存密码");
+                            ui.checkbox(&mut tab.auth_save, "保存密码");
                         }
                         crate::ssh::AuthPromptKind::KeyboardInteractive => {
                             for (i, (p, echo)) in prompts.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.label(p);
-                                    ui.add(egui::TextEdit::singleline(&mut responses[i]).password(!echo).desired_width(220.0));
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut tab.auth_responses[i])
+                                            .password(!echo)
+                                            .desired_width(220.0),
+                                    );
+                                    if i == 0 {
+                                        let any_focus = ui.memory(|m| m.focused().is_some());
+                                        if !any_focus {
+                                            resp.request_focus();
+                                        }
+                                    }
                                 });
                             }
                         }
@@ -769,20 +791,38 @@ impl App {
                         if ui.button("取消").clicked() { cancel = true; }
                     });
                 });
+            // 认证提示期间关闭 IME：中文输入法激活时回车会被 IME 吞掉
+            // （收不到 Key::Enter），密码框里就没法按回车提交。
+            // 不能用 ViewportCommand::IMEAllowed —— egui 每帧依据
+            // platform_output.ime 重新 set_ime_allowed，会把它覆盖掉，
+            // 所以这里直接把本帧的 ime 需求清掉。
+            ctx.output_mut(|o| o.ime = None);
             if ok {
-                if let Some(reply) = prompt.reply.take() {
-                    let resp = match kind {
-                        crate::ssh::AuthPromptKind::KeyboardInteractive => crate::ssh::AuthResponse::KeyboardInteractive(responses),
-                        _ => crate::ssh::AuthResponse::Password(password, save),
-                    };
-                    let _ = reply.send(resp);
+                let resp = match kind {
+                    crate::ssh::AuthPromptKind::KeyboardInteractive => {
+                        crate::ssh::AuthResponse::KeyboardInteractive(tab.auth_responses.clone())
+                    }
+                    _ => crate::ssh::AuthResponse::Password(tab.auth_input.clone(), tab.auth_save),
+                };
+                if let Some(prompt) = tab.auth_prompt().as_mut() {
+                    if let Some(reply) = prompt.reply.take() {
+                        let _ = reply.send(resp);
+                    }
                 }
                 *tab.auth_prompt() = None;
+                tab.auth_input.clear();
+                tab.auth_responses.clear();
+                tab.auth_save = false;
             } else if cancel {
-                if let Some(reply) = prompt.reply.take() {
-                    let _ = reply.send(crate::ssh::AuthResponse::Cancel);
+                if let Some(prompt) = tab.auth_prompt().as_mut() {
+                    if let Some(reply) = prompt.reply.take() {
+                        let _ = reply.send(crate::ssh::AuthResponse::Cancel);
+                    }
                 }
                 *tab.auth_prompt() = None;
+                tab.auth_input.clear();
+                tab.auth_responses.clear();
+                tab.auth_save = false;
             }
         }
     }

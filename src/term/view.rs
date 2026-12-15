@@ -126,7 +126,12 @@ impl TerminalView {
         if response.clicked() {
             response.request_focus();
         }
-        let has_focus = response.has_focus() || focused;
+        // 其它控件（认证提示的密码框、输入框等）持有焦点时，终端不能再抢键盘输入，
+        // 更不能把 Text/Key(pressed) 事件消费掉 —— `focused` 表示「当前标签页」，
+        // 恒为 true；之前直接用 `response.has_focus() || focused`，导致密码框
+        // 拿不到回车（Key::Enter 被终端吞了），也拿不到普通键入。
+        let other_focused = ctx.memory(|m| m.focused().is_some());
+        let has_focus = response.has_focus() || (focused && !other_focused);
         term.term.is_focused = has_focus;
 
         // 光标闪烁

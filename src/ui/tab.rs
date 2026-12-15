@@ -210,6 +210,14 @@ pub struct Tab {
     pub proc_detail: Option<ProcDetail>,
     /// 上次监控快照（try_lock 失败时复用，防闪烁）
     pub monitor_cache: Option<MonitorSnapshot>,
+    /// 认证提示的输入缓冲。
+    /// 必须跨帧保留 —— 之前是在 render 里 `let mut password = String::new()`，
+    /// 每帧重建成空串，导致输入的文字下一帧就被清空（表现为「输不了密码」）。
+    pub auth_input: String,
+    /// 键盘交互认证各提示的输入缓冲
+    pub auth_responses: Vec<String>,
+    /// 认证提示里「保存密码」勾选状态（同样必须跨帧保留）
+    pub auth_save: bool,
 }
 
 /// 进程详情（双击进程后异步采集）
@@ -330,6 +338,9 @@ impl Tab {
             listen_split: 0.55,
             proc_detail: None,
             monitor_cache: None,
+            auth_input: String::new(),
+            auth_responses: Vec::new(),
+            auth_save: false,
         }
     }
 
@@ -380,6 +391,9 @@ impl Tab {
             listen_split: 0.55,
             proc_detail: None,
             monitor_cache: None,
+            auth_input: String::new(),
+            auth_responses: Vec::new(),
+            auth_save: false,
         })
     }
 
@@ -522,6 +536,10 @@ impl Tab {
                 }
                 SessionEvent::AuthPrompt(p) => {
                     *self.auth_prompt() = Some(p);
+                    // 新提示（例如密码输错后重试）要清掉上一次的输入
+                    self.auth_input.clear();
+                    self.auth_responses.clear();
+                    self.auth_save = false;
                 }
                 SessionEvent::TunnelState { id, running, error, actual_port } => {
                     if let TabKind::Ssh { tunnel_states, .. } = &mut self.kind {
