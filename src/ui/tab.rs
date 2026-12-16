@@ -581,6 +581,7 @@ impl Tab {
             font_size: self.font_size,
             scheme,
             cursor_blink: settings.cursor_blink,
+            cursor_style: settings.cursor_style,
             copy_on_select: settings.copy_on_select,
             right_click_paste: settings.right_click_paste,
         };

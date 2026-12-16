@@ -38,11 +38,12 @@ pub fn encode_key(event: &Event, mode: TermMode) -> Option<Vec<u8>> {
             }
         }
         Key::Escape => Some(vec![0x1b]),
+        // 普通空格由 egui 的 Event::Text(" ") 处理；这里再发一次就会变成两个空格
         Key::Space => {
             if mods.ctrl {
                 Some(vec![0x00])
             } else {
-                Some(vec![b' '])
+                None
             }
         }
         Key::ArrowUp => Some(cursor_seq(b'A', app_cursor)),
@@ -188,6 +189,7 @@ fn key_char(key: Key, shift: bool) -> Option<char> {
         Key::Num7 => '7',
         Key::Num8 => '8',
         Key::Num9 => '9',
+        Key::Space => ' ',
         _ => return None,
     };
     Some(if shift { lower.to_ascii_uppercase() } else { lower })

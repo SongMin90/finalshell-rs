@@ -15,6 +15,8 @@ pub struct ViewConfig {
     pub font_size: f32,
     pub scheme: &'static ColorScheme,
     pub cursor_blink: bool,
+    /// 光标形状（设置里选的；覆盖终端程序经转义序列设的形状，隐藏除外）
+    pub cursor_style: crate::config::CursorStyle,
     pub copy_on_select: bool,
     pub right_click_paste: bool,
 }
@@ -83,15 +85,13 @@ impl TerminalView {
             let h = f.row_height(&font_id);
             (w, h)
         });
-        // 等宽字体宽度取整，避免累积误差
-        self.cell_w = (w * 2.0).round() / 2.0;
-        self.cell_h = (h * 1.15).round();
-        if self.cell_w < 4.0 {
-            self.cell_w = font_size * 0.6;
-        }
-        if self.cell_h < 6.0 {
-            self.cell_h = font_size * 1.2;
-        }
+        // 单元格宽度必须等于字体的真实 advance：
+        // 文本是用 layout_no_wrap 按真实 advance 绘制的（比如 7.697px），
+        // 若把格子宽度取整成 7.5px，每 47 字符就会漂移整整一格 ——
+        // 表现为「光标位置不准确」（光标比文字末端少一格）。
+        self.cell_w = if w >= 4.0 { w } else { font_size * 0.6 };
+        // 行高保留一点行距（1.15x），同样不取整，避免几十行后纵向漂移
+        self.cell_h = if h > 0.0 { h * 1.15 } else { font_size * 1.2 };
     }
 
     /// 主渲染入口。返回需要写入 PTY 的数据等。
@@ -133,6 +133,26 @@ impl TerminalView {
         let other_focused = ctx.memory(|m| m.focused().is_some());
         let has_focus = response.has_focus() || (focused && !other_focused);
         term.term.is_focused = has_focus;
+        if has_focus {
+            // 让 egui 的焦点真正落在终端上，并锁住 Tab / 方向键 / Esc：
+            // 否则按 Tab 会被 egui 当成「焦点移动到下一个控件」，
+            // 终端随即失去焦点，后面的输入全部无效。
+            if !response.has_focus() {
+                response.request_focus();
+            } else {
+                ctx.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        response.id,
+                        egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    );
+                });
+            }
+        }
 
         // 光标闪烁
         if cfg.cursor_blink && has_focus {
@@ -195,6 +215,26 @@ impl TerminalView {
                     }
                     egui::Event::Paste(text) => {
                         out.write.extend(keymap::encode_paste(text, mode));
+                    }
+                    // egui-winit 把 Ctrl+C / Ctrl+X 截成 Copy / Cut 事件（不再发 Key 事件），
+                    // 所以终端收不到 Ctrl+C。有选区先复制，没有选区就把 ^C (0x03) 发给前台程序。
+                    egui::Event::Copy => {
+                        let mut copied = false;
+                        if let Some(text) = term.selection_text() {
+                            if text.is_empty() {
+                                // 空选区视同无选区
+                            } else {
+                                ctx.copy_text(text.clone());
+                                out.copied = Some(text);
+                                copied = true;
+                            }
+                        }
+                        if !copied {
+                            out.write.push(0x03);
+                        }
+                    }
+                    egui::Event::Cut => {
+                        out.write.push(0x18);
                     }
                     egui::Event::Key { key, pressed: true, modifiers, .. } => {
                         // 快捷键：Ctrl+Shift+C 复制 / Ctrl+Shift+V 粘贴 / Ctrl+Shift+F 搜索
@@ -279,7 +319,14 @@ impl TerminalView {
             // 消费掉已处理的按键，避免 egui 其它控件重复响应
             ctx.input_mut(|i| {
                 i.events.retain(|ev| {
-                    !matches!(ev, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Key { pressed: true, .. })
+                    !matches!(
+                        ev,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Copy
+                            | egui::Event::Cut
+                            | egui::Event::Key { pressed: true, .. }
+                    )
                 });
             });
         }
@@ -484,7 +531,15 @@ impl TerminalView {
         let content = term.term.renderable_content();
         let display_offset = content.display_offset;
         let selection = content.selection;
-        let cursor = content.cursor;
+        let mut cursor = content.cursor;
+        // 用户设置优先：程序要求隐藏时保持隐藏，否则用设置里的形状
+        if cursor.shape != CursorShape::Hidden {
+            cursor.shape = match cfg.cursor_style {
+                crate::config::CursorStyle::Block => CursorShape::Block,
+                crate::config::CursorStyle::Underline => CursorShape::Underline,
+                crate::config::CursorStyle::Bar => CursorShape::Beam,
+            };
+        }
         let colors = content.colors;
         let mode = content.mode;
 
