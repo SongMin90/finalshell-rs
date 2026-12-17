@@ -204,7 +204,7 @@ fn show_processes(ui: &mut Ui, tab: &mut Tab, snap: &MonitorSnapshot, list_h: f3
             }
             ui.end_row();
 
-            for p in procs.iter().take(400) {
+            for p in procs.iter() {
                 ui.add_sized([w_pid, 18.0], egui::Label::new(RichText::new(format!("{}", p.pid)).monospace().small()));
                 ui.add_sized([w_user, 18.0], egui::Label::new(RichText::new(&p.user).small()).truncate());
                 ui.add_sized([w_cpu, 18.0], egui::Label::new(RichText::new(format!("{:.1}", p.cpu)).monospace().small().color(pct_color(p.cpu))));

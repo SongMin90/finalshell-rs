@@ -193,7 +193,7 @@ echo '===END==='
 "#;
 
 const PROC_SCRIPT: &str = r#"
-ps -eo pid,user,pcpu,pmem,rss,args --sort=-pcpu 2>/dev/null | head -40
+ps -eo pid,user,pcpu,pmem,rss,args --sort=-pcpu 2>/dev/null
 "#;
 
 const DISK_SCRIPT: &str = r#"
@@ -1878,6 +1878,13 @@ Ethernet adapter \u{672c}\u{5730}\u{8fde}\u{63a5}:\r\n\r\n\
         assert!(procs[0].command.contains("sucheng-server-1.0.jar --task.enable=true"), "命令应完整保留空格: {}", procs[0].command);
         assert_eq!(procs[1].user, "mysql");
         assert_eq!(procs[3].command, "sshd: root@pts/3");
+    }
+
+    #[test]
+    fn test_proc_script_not_truncated() {
+        // 必须输出全量进程：按 CPU 排序后再 head 会截掉低 CPU 服务（如 canal）
+        assert!(!PROC_SCRIPT.contains("head"), "PROC_SCRIPT 不应截断进程列表");
+        assert!(PROC_SCRIPT.contains("ps -eo pid,user,pcpu,pmem,rss,args"));
     }
 
     #[test]
