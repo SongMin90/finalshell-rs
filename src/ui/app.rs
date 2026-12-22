@@ -1,10 +1,13 @@
 //! 主应用：FinalShell 风格布局。
 
+use super::ai_chat;
+use super::ai_settings_window::{self, AiSettingsDraft};
 use super::conn_editor::ConnEditor;
 use super::sidebar::{self, SidebarAction};
 use super::snippets::SnippetsPanel;
 use super::tab::{Dialog, Tab, TabKind};
 use super::{fonts, monitor_panel, sftp_panel, settings_window, theme};
+use crate::ai::AiStore;
 use crate::config::{ConfigStore, ConnectionProfile, KnownHost, Vault};
 use egui::{Color32, RichText};
 use std::collections::HashSet;
@@ -46,6 +49,12 @@ pub struct App {
     /// 侧栏折叠分组（从 settings 载入，变更后回写）
     pub collapsed_groups: HashSet<String>,
     pub local_group_collapsed: bool,
+    /// AI 历史会话
+    pub ai_store: AiStore,
+    pub ai_dirty: bool,
+    /// AI 设置窗口
+    pub ai_settings_open: bool,
+    pub ai_settings_draft: AiSettingsDraft,
 }
 
 impl App {
@@ -56,6 +65,8 @@ impl App {
         std::fs::create_dir_all(&config_dir).ok();
         let store = ConfigStore::load(config_dir.clone());
         let vault = Vault::open(&config_dir).expect("初始化加密存储");
+        let ai_store = AiStore::load(&store.dir);
+        let ai_settings_draft = AiSettingsDraft::from_settings(&store.settings, &vault);
 
         // 字体
         let font_defs = fonts::load_fonts(&store.settings.mono_font_path, &store.settings.cjk_font_path);
@@ -103,7 +114,17 @@ impl App {
             auto_connect_done: false,
             collapsed_groups,
             local_group_collapsed,
+            ai_store,
+            ai_dirty: false,
+            ai_settings_open: false,
+            ai_settings_draft,
         }
+    }
+
+    fn open_ai_settings(&mut self) {
+        self.ai_settings_draft =
+            AiSettingsDraft::from_settings(&self.store.settings, &self.vault);
+        self.ai_settings_open = true;
     }
 
     fn online_ids(&self) -> HashSet<String> {
@@ -158,6 +179,9 @@ impl App {
         if idx < self.tabs.len() {
             self.tabs[idx].disconnect();
             self.tabs.remove(idx);
+            if idx < self.active_tab {
+                self.active_tab -= 1;
+            }
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len().saturating_sub(1);
             }
@@ -230,8 +254,23 @@ impl App {
     fn pump_tabs(&mut self) {
         let active = self.active_tab;
         let settings = self.store.settings.clone();
+        let ai_store = &mut self.ai_store;
+        let ai_dirty = &mut self.ai_dirty;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             tab.pump_events(i == active, &settings);
+
+            // AI 事件
+            if tab.ai_chat.rx.is_some() {
+                let mut events = Vec::new();
+                if let Some(rx) = &tab.ai_chat.rx {
+                    while let Ok(ev) = rx.try_recv() {
+                        events.push(ev);
+                    }
+                }
+                for ev in events {
+                    ai_chat::handle_event(&mut tab.ai_chat, ai_store, ev, ai_dirty);
+                }
+            }
 
             // 处理待保存密码
             if let Some(pw) = tab.pending_save_password.take() {
@@ -446,7 +485,7 @@ impl App {
             // 认证/主机密钥提示
             self.render_auth_prompts(&ctx, active);
             // 关闭确认
-            self.render_close_confirm(&ctx, active);
+            self.render_close_confirms(&ctx);
         });
     }
 
@@ -475,6 +514,13 @@ impl App {
                 }
                 if ui.small_button("⏏ 断开").clicked() {
                     tab.disconnect();
+                }
+                if ui
+                    .add(toggle_button("AI", tab.ai_open))
+                    .on_hover_text("AI 助手 (Ctrl+Shift+A)")
+                    .clicked()
+                {
+                    tab.ai_open = !tab.ai_open;
                 }
             }
             ui.separator();
@@ -531,7 +577,7 @@ impl App {
             Dialog::Mkdir { mut name } => {
                 let mut open = true;
                 let mut ok = false;
-                egui::Window::new("新建目录").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("新建目录").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("名称:");
                         ui.add(egui::TextEdit::singleline(&mut name).desired_width(200.0));
@@ -555,7 +601,7 @@ impl App {
             Dialog::Rename { path, mut new_name } => {
                 let mut open = true;
                 let mut ok = false;
-                egui::Window::new("重命名").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("重命名").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("新名称:");
                         ui.add(egui::TextEdit::singleline(&mut new_name).desired_width(200.0));
@@ -581,7 +627,7 @@ impl App {
             Dialog::Delete { entries } => {
                 let mut open = true;
                 let mut ok = false;
-                egui::Window::new("确认删除").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("确认删除").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
                     ui.label(format!("确定删除以下 {} 项？此操作不可恢复！", entries.len()));
                     egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         for e in &entries {
@@ -602,7 +648,7 @@ impl App {
             Dialog::Chmod { path, mut mode } => {
                 let mut open = true;
                 let mut ok = false;
-                egui::Window::new("修改权限").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("修改权限").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("权限 (八进制):");
                         ui.add(egui::TextEdit::singleline(&mut mode).desired_width(80.0));
@@ -636,6 +682,7 @@ impl App {
         let mut close = false;
         let title = format!("编辑: {}", ef.path);
         egui::Window::new(title)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .default_size([700.0, 500.0])
             .resizable(true)
@@ -697,6 +744,7 @@ impl App {
             let info = hk.info.clone();
             let known = hk.known.clone();
             egui::Window::new("主机密钥确认")
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
                 .default_width(480.0)
@@ -739,6 +787,7 @@ impl App {
             let mut ok = false;
             let mut cancel = false;
             egui::Window::new("认证")
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
                 .default_width(400.0)
@@ -827,29 +876,36 @@ impl App {
         }
     }
 
-    fn render_close_confirm(&mut self, ctx: &egui::Context, active: usize) {
-        let tab = &mut self.tabs[active];
-        if !tab.confirm_close {
-            return;
-        }
-        let mut close = false;
-        let mut cancel = false;
-        let title = tab.title.clone();
-        egui::Window::new("关闭标签页")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!("确定关闭「{title}」？连接将断开。"));
-                ui.horizontal(|ui| {
-                    if ui.button("关闭").clicked() { close = true; }
-                    if ui.button("取消").clicked() { cancel = true; }
+    fn render_close_confirms(&mut self, ctx: &egui::Context) {
+        let mut to_close: Vec<usize> = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if !tab.confirm_close {
+                continue;
+            }
+            let mut close = false;
+            let mut cancel = false;
+            let title = tab.title.clone();
+            egui::Window::new("关闭标签页")
+                .id(egui::Id::unique(("close_confirm", tab.id)))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("确定关闭「{title}」？连接将断开。"));
+                    ui.horizontal(|ui| {
+                        if ui.button("关闭").clicked() { close = true; }
+                        if ui.button("取消").clicked() { cancel = true; }
+                    });
                 });
-            });
-        if close {
-            tab.confirm_close = false;
-            self.close_tab(active);
-        } else if cancel {
-            tab.confirm_close = false;
+            if close {
+                tab.confirm_close = false;
+                to_close.push(i);
+            } else if cancel {
+                tab.confirm_close = false;
+            }
+        }
+        for i in to_close.into_iter().rev() {
+            self.close_tab(i);
         }
     }
 
@@ -962,6 +1018,11 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button("工具", |ui| {
+                    if ui.button("✦ AI 设置…").clicked() {
+                        self.open_ai_settings();
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("批量执行…").clicked() {
                         self.snippets_panel.batch_open = true;
                         self.show_snippets = true;
@@ -1045,6 +1106,7 @@ impl eframe::App for App {
         self.render_central(ui);
 
         // 对话框们
+        self.render_ai_windows(&ctx);
         self.render_dialogs(&ctx);
 
         // 保存设置
@@ -1056,6 +1118,12 @@ impl eframe::App for App {
             self.snippets_changed = false;
             self.store.save_snippets().ok();
         }
+        if self.ai_dirty {
+            self.ai_dirty = false;
+            if let Err(e) = self.ai_store.save(&self.store.dir) {
+                log::warn!("保存 AI 会话失败: {e:#}");
+            }
+        }
 
         // 持续刷新（终端光标/监控）
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1066,6 +1134,7 @@ impl eframe::App for App {
             tab.disconnect();
         }
         self.store.save_all().ok();
+        self.ai_store.save(&self.store.dir).ok();
     }
 }
 
@@ -1077,6 +1146,7 @@ impl App {
         let mut next_tab = false;
         let mut toggle_sftp = false;
         let mut toggle_monitor = false;
+        let mut toggle_ai = false;
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::T) {
                 new_conn = true;
@@ -1093,7 +1163,20 @@ impl App {
             if i.consume_key(egui::Modifiers::NONE, egui::Key::F3) {
                 toggle_monitor = true;
             }
+            if i.consume_key(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::A,
+            ) {
+                toggle_ai = true;
+            }
         });
+        if toggle_ai {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                if tab.is_ssh() {
+                    tab.ai_open = !tab.ai_open;
+                }
+            }
+        }
         if toggle_sftp {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 tab.sftp_open = !tab.sftp_open;
@@ -1124,7 +1207,52 @@ impl App {
         }
     }
 
+    fn render_ai_windows(&mut self, ctx: &egui::Context) {
+        let active = self.active_tab;
+        let settings = self.store.settings.clone();
+        let api_key = self
+            .vault
+            .decrypt_opt(&self.store.settings.ai_api_key_enc)
+            .unwrap_or_default();
+        let mut dirty = self.ai_dirty;
+        let mut request_settings = false;
+        {
+            let Some(tab) = self.tabs.get_mut(active) else {
+                return;
+            };
+            if tab.ai_open {
+                ai_chat::show(
+                    ctx,
+                    tab,
+                    &mut self.ai_store,
+                    &settings,
+                    &api_key,
+                    &mut dirty,
+                    &mut request_settings,
+                );
+            }
+        }
+        self.ai_dirty = dirty;
+        if request_settings {
+            self.open_ai_settings();
+        }
+    }
+
     fn render_dialogs(&mut self, ctx: &egui::Context) {
+        // AI 设置
+        if self.ai_settings_open {
+            let mut open = true;
+            let saved = ai_settings_window::show(ctx, &mut self.ai_settings_draft, &mut open);
+            if saved {
+                self.ai_settings_draft
+                    .apply(&mut self.store.settings, &self.vault);
+                self.settings_changed = true;
+                self.ai_settings_open = false;
+            } else if !open {
+                self.ai_settings_open = false;
+            }
+        }
+
         // 进程详情窗口：对所有标签页渲染，避免切标签/关监控栏后弹窗消失
         for tab in &mut self.tabs {
             monitor_panel::show_proc_detail(ctx, tab);
@@ -1195,7 +1323,7 @@ impl App {
             let name = self.store.find(&id).map(|c| c.display_title()).unwrap_or_default();
             let mut ok = false;
             let mut cancel = false;
-            egui::Window::new("删除连接").collapsible(false).show(ctx, |ui| {
+            egui::Window::new("删除连接").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
                 ui.label(format!("确定删除连接「{name}」？"));
                 ui.horizontal(|ui| {
                     if ui.button("删除").clicked() { ok = true; }
@@ -1214,7 +1342,7 @@ impl App {
         // 关于
         if self.about_open {
             let mut open = true;
-            egui::Window::new("关于").open(&mut open).collapsible(false).show(ctx, |ui| {
+            egui::Window::new("关于").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).collapsible(false).show(ctx, |ui| {
                 ui.heading("FinalShell RS");
                 ui.label("版本 1.0.0");
                 ui.label("Rust 实现的 SSH 客户端 / SFTP 文件管理 / 服务器监控");
@@ -1233,7 +1361,7 @@ impl App {
         if self.quit_confirm {
             let mut ok = false;
             let mut cancel = false;
-            egui::Window::new("退出").collapsible(false).show(ctx, |ui| {
+            egui::Window::new("退出").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
                 ui.label(format!("当前有 {} 个会话，确定退出？", self.tabs.len()));
                 ui.horizontal(|ui| {
                     if ui.button("退出").clicked() { ok = true; }

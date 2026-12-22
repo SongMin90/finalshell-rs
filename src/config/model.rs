@@ -299,6 +299,41 @@ pub struct Settings {
     /// 整个连接侧栏是否收起为窄条
     #[serde(default)]
     pub sidebar_collapsed: bool,
+
+    // ── AI 助手设置（OpenAI 兼容接口）──────────────────────────────
+    /// API 地址，如 https://api.openai.com/v1
+    #[serde(default = "default_ai_base_url")]
+    pub ai_base_url: String,
+    /// AES 加密后的 API Key（enc:v1: 前缀）
+    #[serde(default)]
+    pub ai_api_key_enc: Option<String>,
+    /// 模型名
+    #[serde(default = "default_ai_model")]
+    pub ai_model: String,
+    /// 采样温度
+    #[serde(default = "default_ai_temperature")]
+    pub ai_temperature: f32,
+    /// Top P
+    #[serde(default = "default_ai_top_p")]
+    pub ai_top_p: f32,
+    /// 最大输出 tokens
+    #[serde(default = "default_ai_max_tokens")]
+    pub ai_max_tokens: u32,
+    /// 流式读取空闲超时（秒）
+    #[serde(default = "default_ai_timeout")]
+    pub ai_timeout_secs: u64,
+    /// 工具调用最大轮数
+    #[serde(default = "default_ai_max_tool_rounds")]
+    pub ai_max_tool_rounds: usize,
+    /// 系统提示词
+    #[serde(default = "default_ai_system_prompt")]
+    pub ai_system_prompt: String,
+    /// 执行工具（命令/写文件）前是否弹窗确认
+    #[serde(default = "default_true")]
+    pub ai_confirm_tools: bool,
+    /// 是否允许模型调用工具控制服务器
+    #[serde(default = "default_true")]
+    pub ai_enable_tools: bool,
 }
 
 fn default_scheme() -> String {
@@ -318,6 +353,30 @@ fn default_monitor_interval() -> u64 {
 }
 fn default_monitor_history() -> usize {
     120
+}
+fn default_ai_base_url() -> String {
+    "https://api.openai.com/v1".into()
+}
+fn default_ai_model() -> String {
+    "gpt-4o-mini".into()
+}
+fn default_ai_temperature() -> f32 {
+    0.7
+}
+fn default_ai_top_p() -> f32 {
+    1.0
+}
+fn default_ai_max_tokens() -> u32 {
+    128_000
+}
+fn default_ai_timeout() -> u64 {
+    300
+}
+fn default_ai_max_tool_rounds() -> usize {
+    100
+}
+fn default_ai_system_prompt() -> String {
+    "你是一名专业的 Linux 服务器运维助手，正在通过 SSH 管理用户当前连接的服务器。\n请根据用户目标主动调用工具来检查或操作服务器；操作前先确认现状，操作后验证结果，准确性优先。\n执行命令后必须根据实际输出回答，不要编造未执行过的结果；删除、重启、停服、修改配置等危险操作请先向用户说明。\n回答使用简洁的中文和 Markdown。".into()
 }
 
 impl Default for Settings {
@@ -350,6 +409,17 @@ impl Default for Settings {
             collapsed_groups: Vec::new(),
             local_group_collapsed: true,
             sidebar_collapsed: false,
+            ai_base_url: default_ai_base_url(),
+            ai_api_key_enc: None,
+            ai_model: default_ai_model(),
+            ai_temperature: default_ai_temperature(),
+            ai_top_p: default_ai_top_p(),
+            ai_max_tokens: default_ai_max_tokens(),
+            ai_timeout_secs: default_ai_timeout(),
+            ai_max_tool_rounds: default_ai_max_tool_rounds(),
+            ai_system_prompt: default_ai_system_prompt(),
+            ai_confirm_tools: true,
+            ai_enable_tools: true,
         }
     }
 }

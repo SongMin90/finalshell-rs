@@ -9,6 +9,7 @@ use crate::sftp::{self, FileEntry, SftpRef};
 use crate::ssh::{self, SessionEvent, SessionHandle, SessionState};
 use crate::term::view::{TerminalView, ViewConfig, ViewOutput};
 use crate::term::{colors, Terminal};
+use crate::ui::ai_chat::AiChatState;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -142,6 +143,9 @@ pub struct Tab {
     pub kind: TabKind,
     pub terminal: Terminal,
     pub view: TerminalView,
+    /// AI 助手窗口是否展开
+    pub ai_open: bool,
+    pub ai_chat: AiChatState,
     /// 底部 SFTP 面板是否展开
     pub sftp_open: bool,
     pub sftp: SftpPanel,
@@ -301,6 +305,8 @@ impl Tab {
             },
             terminal,
             view: TerminalView::default(),
+            ai_open: false,
+            ai_chat: AiChatState::default(),
             sftp_open: false,
             sftp: SftpPanel { show_hidden: settings.sftp_show_hidden, ..Default::default() },
             monitor_open: false,
@@ -354,6 +360,8 @@ impl Tab {
             kind: TabKind::Local { pty, shell_name: shell_name.to_string() },
             terminal,
             view: TerminalView::default(),
+            ai_open: false,
+            ai_chat: AiChatState::default(),
             sftp_open: false,
             sftp: SftpPanel::default(),
             monitor_open: false,
@@ -628,6 +636,7 @@ impl Tab {
     }
 
     pub fn disconnect(&mut self) {
+        self.ai_chat.cancel_running();
         match &mut self.kind {
             TabKind::Ssh { session, monitor_stop, monitor_task, .. } => {
                 monitor_stop.store(true, Ordering::SeqCst);

@@ -37,6 +37,7 @@ impl ConnEditor {
         let mut result = None;
         let mut open = true;
         egui::Window::new(if self.is_new { "新建连接" } else { "编辑连接" })
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .resizable(true)
             .default_width(520.0)

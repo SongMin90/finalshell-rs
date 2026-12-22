@@ -1,3 +1,6 @@
+pub mod ai_chat;
+pub mod ai_markdown;
+pub mod ai_settings_window;
 pub mod app;
 pub mod conn_editor;
 pub mod fonts;

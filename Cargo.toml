@@ -33,6 +33,9 @@ futures = "0.3"
 crossbeam-channel = "0.5"
 bytes = "1"
 
+# AI 助手（OpenAI 兼容 SSE 接口）
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+
 # 序列化 / 存储
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

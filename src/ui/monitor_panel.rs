@@ -740,6 +740,7 @@ pub fn show_proc_detail(ctx: &egui::Context, tab: &mut Tab) {
     let mut open = true;
     let mut close = false;
     egui::Window::new(format!("进程详情 PID {pid}"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .open(&mut open)
         .resizable(true)
         .default_size([640.0, 480.0])

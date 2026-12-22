@@ -58,6 +58,17 @@ FinalShell 是很好用的国产 SSH 客户端，但需要注册账号、连不�
 
 采集走 SSH exec 通道，不需要在服务器上装任何 agent。
 
+### AI 助手
+
+连接服务器后，点击工具栏「重连 / 断开」右侧的 **AI** 按钮即可打开对话窗口：
+
+- OpenAI 兼容的 `/chat/completions` 接口，SSE 流式逐字输出
+- Markdown 渲染（标题、列表、代码块、行内代码、链接、粗体/斜体）
+- 工具调用：`ssh_exec` 在当前 SSH 会话执行命令，`read_remote_file` / `write_remote_file` / `list_remote_dir` 通过 SFTP 读写文件
+- 默认执行命令/写文件前弹窗确认（可在 AI 设置中关闭）
+- 按连接保存历史会话，支持新建、切换、删除，持久化到 `ai_sessions.json`
+- 「工具 → AI 设置…」配置 OpenAI 兼容接口（API 地址、API Key（本机 Vault 加密）、自定义模型、输出 tokens、工具轮数、超时、高级采样参数、系统提示词）
+
 ### 其他
 
 - **本地终端**：`portable-pty` 拉起本机 shell（PowerShell / cmd / Git Bash / WSL）
@@ -73,6 +84,7 @@ FinalShell 是很好用的国产 SSH 客户端，但需要注册账号、连不�
 | `Ctrl+T` | 新建连接 |
 | `Ctrl+W` | 关闭当前标签 |
 | `Ctrl+Tab` | 切换到下一个标签 |
+| `Ctrl+Shift+A` | 打开 / 关闭当前连接的 AI 助手 |
 | `F2` | 显示 / 隐藏 SFTP 面板 |
 | `F3` | 显示 / 隐藏监控面板 |
 | 鼠标选中 | 复制（可关） |
@@ -124,6 +136,7 @@ macOS:    ~/Library/Application Support/finalshell-rs/
 | `connections.json` | 连接配置（密码字段为密文）、分组、隧道、代理 |
 | `settings.json` | 全局设置（主题、字体、终端、监控间隔等） |
 | `known_hosts.json` | 主机密钥指纹缓存 |
+| `ai_sessions.json` | AI 助手历史会话（按连接保存，含工具调用记录） |
 | `vault.json` / salt | 本地加密主密钥材料 |
 
 这些文件**只存在于本机**，不会被程序上传，也已在 `.gitignore` 中排除。
@@ -182,6 +195,11 @@ src/
 │   ├── mod.rs              # 列目录、读写、路径处理
 │   └── transfer.rs         # 传输队列与进度
 ├── term/                   # 终端渲染：colors / keymap / view
+├── ai/
+│   ├── client.rs           # OpenAI 兼容 SSE 流式客户端 + 工具定义
+│   ├── agent.rs            # 多轮工具调用循环（SSH exec / SFTP）
+│   ├── history.rs          # AI 历史会话持久化
+│   └── types.rs            # 消息 / 事件 / 配置类型
 ├── monitor/mod.rs          # 远端指标采集与解析
 ├── local_pty.rs            # 本地 shell
 ├── session_log.rs          # 会话日志
@@ -192,6 +210,9 @@ src/
     ├── tab.rs              # 单个标签（终端 + 分屏）
     ├── sftp_panel.rs       # SFTP 双栏
     ├── monitor_panel.rs    # 监控面板
+    ├── ai_chat.rs          # AI 对话窗口
+    ├── ai_markdown.rs      # Markdown 渲染
+    ├── ai_settings_window.rs # AI 参数设置
     ├── snippets.rs         # 代码片段
     ├── settings_window.rs  # 设置
     ├── theme.rs / fonts.rs # 主题与字体

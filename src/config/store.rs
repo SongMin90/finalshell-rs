@@ -63,6 +63,15 @@ impl ConfigStore {
         if store.snippets.is_empty() {
             store.snippets = default_snippets();
         }
+        // 旧版 AI 默认值迁移：模型普遍支持 128k 输出 / 100 轮工具调用
+        if store.settings.ai_max_tokens == 4096
+            && store.settings.ai_timeout_secs == 120
+            && store.settings.ai_max_tool_rounds == 8
+        {
+            store.settings.ai_max_tokens = 128_000;
+            store.settings.ai_timeout_secs = 300;
+            store.settings.ai_max_tool_rounds = 100;
+        }
         store
     }
 

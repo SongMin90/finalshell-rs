@@ -5,6 +5,7 @@ use crate::config::{CursorStyle, Settings};
 pub fn show(ctx: &egui::Context, settings: &mut Settings, open: &mut bool, changed: &mut bool) {
     let mut save = false;
     egui::Window::new("设置")
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .open(open)
         .collapsible(false)
         .resizable(true)

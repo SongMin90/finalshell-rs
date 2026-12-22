@@ -107,6 +107,7 @@ pub fn edit_dialog(ctx: &egui::Context, panel: &mut SnippetsPanel, snippets: &mu
     let mut save = false;
     let mut cancel = false;
     egui::Window::new(if panel.is_new { "新建命令片段" } else { "编辑命令片段" })
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -163,6 +164,7 @@ pub fn batch_dialog(
     let mut result = None;
     let mut open = true;
     egui::Window::new("批量执行命令")
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .open(&mut open)
         .collapsible(false)
         .default_width(450.0)

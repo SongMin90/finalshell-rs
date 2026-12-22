@@ -3,6 +3,7 @@
 //! FinalShell-RS：Rust 实现的 FinalShell 风格 SSH 客户端。
 //! 功能：多标签 SSH 终端、SFTP 文件管理、服务器监控、端口转发、本地终端。
 
+mod ai;
 mod config;
 mod local_pty;
 mod monitor;
