@@ -353,7 +353,9 @@ impl TerminalView {
         let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
 
-        if primary_pressed && rect.contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO))) {
+        // 只有真正点到终端（未被 AI 弹窗等上层窗口遮挡）时才开始选择，
+        // 否则拖动弹窗标题栏时会把下方终端也拖出一段选区。
+        if primary_pressed && response.contains_pointer() {
             let now = ctx.input(|i| i.time);
             let pos = pointer_pos.unwrap_or(Pos2::ZERO);
             // 双击/三击判定
