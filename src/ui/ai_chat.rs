@@ -459,13 +459,20 @@ fn render_window(
         })
         .collect();
 
+    // 默认居中显示，但不再使用 anchor（anchor 会锁定窗口位置）；
+    // 允许用户拖动标题栏移动窗口，位置由 egui 记忆并按标签隔离。
+    const DEFAULT_SIZE: egui::Vec2 = egui::vec2(820.0, 570.0);
+    let default_pos = ctx.content_rect().center() - DEFAULT_SIZE / 2.0;
+
     egui::Window::new(title)
         .id(egui::Id::unique(("ai_window", tab_id)))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_pos(default_pos)
         .open(&mut window_open)
         .collapsible(false)
         .resizable(true)
-        .default_size([820.0, 570.0])
+        .movable(true)
+        .drag_area(egui::WindowDrag::TitleBar)
+        .default_size(DEFAULT_SIZE)
         .min_width(640.0)
         .show(ctx, |ui| {
             ui.set_min_width(620.0);

@@ -287,9 +287,6 @@ pub struct Settings {
     /// 下载默认目录，空 = 系统下载目录
     #[serde(default)]
     pub download_dir: String,
-    /// 启动后自动连接的名称或 host（空 = 不自动连接）
-    #[serde(default)]
-    pub auto_connect: String,
     /// 侧栏折叠的分组路径（持久化，跨重启保留）
     #[serde(default)]
     pub collapsed_groups: Vec<String>,
@@ -405,7 +402,6 @@ impl Default for Settings {
             show_sidebar: true,
             show_statusbar: true,
             download_dir: String::new(),
-            auto_connect: String::new(),
             collapsed_groups: Vec::new(),
             local_group_collapsed: true,
             sidebar_collapsed: false,

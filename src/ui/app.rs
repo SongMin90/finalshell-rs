@@ -44,8 +44,6 @@ pub struct App {
     /// 当前主题（用于检测变化）
     pub current_theme: crate::config::AppTheme,
     pub current_ui_font: f32,
-    /// 启动自动连接已处理
-    pub auto_connect_done: bool,
     /// 侧栏折叠分组（从 settings 载入，变更后回写）
     pub collapsed_groups: HashSet<String>,
     pub local_group_collapsed: bool,
@@ -111,7 +109,6 @@ impl App {
             global_msg: String::new(),
             delete_conn_confirm: None,
             fonts_dirty: false,
-            auto_connect_done: false,
             collapsed_groups,
             local_group_collapsed,
             ai_store,
@@ -943,23 +940,6 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // 启动自动连接（设置 auto_connect 非空时，首帧后连接一次）
-        if !self.auto_connect_done {
-            self.auto_connect_done = true;
-            let target = self.store.settings.auto_connect.trim().to_string();
-            if !target.is_empty() {
-                let tl = target.to_lowercase();
-                let found = self.store.connections.iter()
-                    .find(|c| c.name == target || c.host == target)
-                    .or_else(|| self.store.connections.iter().find(|c| {
-                        c.name.to_lowercase().contains(&tl) || c.host.to_lowercase().contains(&tl)
-                    }))
-                    .cloned();
-                if let Some(profile) = found {
-                    self.open_ssh_tab(profile);
-                }
-            }
-        }
         // 主题/字号变化
         if self.current_theme != self.store.settings.theme {
             self.current_theme = self.store.settings.theme;
