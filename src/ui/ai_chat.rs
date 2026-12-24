@@ -779,11 +779,17 @@ fn render_streaming(ui: &mut egui::Ui, chat: &AiChatState) {
                 .id_salt("ai_stream_reason")
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(&chat.streaming_reasoning)
-                            .small()
-                            .italics()
-                            .color(Color32::from_gray(160)),
+                    if ui.small_button("⧉ 复制思考过程").clicked() {
+                        ui.ctx().copy_text(chat.streaming_reasoning.clone());
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&chat.streaming_reasoning)
+                                .small()
+                                .italics()
+                                .color(Color32::from_gray(160)),
+                        )
+                        .selectable(true),
                     );
                 });
             }
@@ -823,12 +829,21 @@ fn render_message(
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new("你")
-                            .small()
-                            .strong()
-                            .color(Color32::from_rgb(0x7f, 0xb8, 0xe8)),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("你")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(0x7f, 0xb8, 0xe8)),
+                        );
+                        if ui
+                            .small_button("⧉ 复制")
+                            .on_hover_text("复制这条消息")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(content.clone());
+                        }
+                    });
                     ui.add(egui::Label::new(content.as_str()).selectable(true));
                 });
             ui.add_space(6.0);
@@ -851,10 +866,13 @@ fn render_message(
                                 .strong()
                                 .color(Color32::from_rgb(0x3b, 0x8e, 0xea)),
                         );
-                        if !content.trim().is_empty() {
-                            if ui.small_button("⧉ 复制").clicked() {
-                                ui.ctx().copy_text(content.clone());
-                            }
+                        if !content.trim().is_empty()
+                            && ui
+                                .small_button("⧉ 复制")
+                                .on_hover_text("复制这条消息")
+                                .clicked()
+                        {
+                            ui.ctx().copy_text(content.clone());
                         }
                     });
                     if !reasoning.trim().is_empty() {
@@ -869,11 +887,21 @@ fn render_message(
                         .id_salt(("ai_reason", tab_id, idx))
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(reasoning)
-                                    .small()
-                                    .italics()
-                                    .color(Color32::from_gray(160)),
+                            if ui
+                                .small_button("⧉ 复制思考过程")
+                                .on_hover_text("复制思考过程")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(reasoning.clone());
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(reasoning)
+                                        .small()
+                                        .italics()
+                                        .color(Color32::from_gray(160)),
+                                )
+                                .selectable(true),
                             );
                         });
                     }
@@ -929,7 +957,12 @@ fn render_tool_call(
         .id_salt(("ai_tool", tab_id, msg_idx, call_idx))
         .default_open(false)
         .show(ui, |ui| {
-            ui.label(RichText::new("参数").small().color(Color32::from_gray(130)));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("参数").small().color(Color32::from_gray(130)));
+                if ui.small_button("⧉ 复制").clicked() {
+                    ui.ctx().copy_text(format_tool_args(&tc.name, &tc.arguments));
+                }
+            });
             ui.add(
                 egui::Label::new(
                     RichText::new(format_tool_args(&tc.name, &tc.arguments))

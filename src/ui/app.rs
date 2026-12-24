@@ -1120,6 +1120,24 @@ impl eframe::App for App {
 
 impl App {
     fn handle_global_keys(&mut self, ctx: &egui::Context) {
+        // 标签文本选区存在时，Ctrl+Shift+C（终端里习惯的复制键）也触发复制：
+        // egui-winit 只把 Ctrl+C 转成 Event::Copy，Ctrl+Shift+C 仍是普通 Key 事件。
+        let label_selection_active = ctx
+            .plugin_opt::<egui::text_selection::LabelSelectionState>()
+            .map(|p| p.lock().has_selection())
+            .unwrap_or(false);
+        if label_selection_active {
+            let copy_shift_c = ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::C,
+                )
+            });
+            if copy_shift_c {
+                ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+            }
+        }
+
         // Ctrl+T 新建连接, Ctrl+W 关闭标签, Ctrl+Tab 切换
         let mut new_conn = false;
         let mut close_tab = false;

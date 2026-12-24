@@ -201,6 +201,14 @@ impl TerminalView {
     ) {
         let mode = *term.term.mode();
 
+        // 标签文本（AI 消息、监控详情等）里存在选区时，Ctrl+C 必须交给 egui 的
+        // 标签选区复制；否则终端会把 Copy 事件吞掉并当成 ^C 发给远程程序，
+        // 表现为「AI 消息能选中，但按 Ctrl+C 复制不了」。
+        let label_selection_active = ctx
+            .plugin_opt::<egui::text_selection::LabelSelectionState>()
+            .map(|p| p.lock().has_selection())
+            .unwrap_or(false);
+
         // 键盘
         if has_focus {
             let events = ctx.input(|i| i.events.clone());
@@ -219,6 +227,10 @@ impl TerminalView {
                     // egui-winit 把 Ctrl+C / Ctrl+X 截成 Copy / Cut 事件（不再发 Key 事件），
                     // 所以终端收不到 Ctrl+C。有选区先复制，没有选区就把 ^C (0x03) 发给前台程序。
                     egui::Event::Copy => {
+                        if label_selection_active {
+                            // 留给本帧稍后渲染的 egui Label 选区处理
+                            continue;
+                        }
                         let mut copied = false;
                         if let Some(text) = term.selection_text() {
                             if text.is_empty() {
@@ -234,6 +246,10 @@ impl TerminalView {
                         }
                     }
                     egui::Event::Cut => {
+                        if label_selection_active {
+                            // 标签选区按 egui 约定也响应 Cut 事件（复制选区）
+                            continue;
+                        }
                         out.write.push(0x18);
                     }
                     egui::Event::Key { key, pressed: true, modifiers, .. } => {
@@ -316,9 +332,15 @@ impl TerminalView {
                     _ => {}
                 }
             }
-            // 消费掉已处理的按键，避免 egui 其它控件重复响应
+            // 消费掉已处理的按键，避免 egui 其它控件重复响应；
+            // 但标签选区存在时保留 Copy/Cut，交给 egui Label 选区复制。
             ctx.input_mut(|i| {
                 i.events.retain(|ev| {
+                    if label_selection_active
+                        && matches!(ev, egui::Event::Copy | egui::Event::Cut)
+                    {
+                        return true;
+                    }
                     !matches!(
                         ev,
                         egui::Event::Text(_)
