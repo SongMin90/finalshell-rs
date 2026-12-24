@@ -106,6 +106,23 @@ pub struct DiskInfo {
     pub percent: f64,
 }
 
+/// 温度传感器类别
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TempKind {
+    Cpu,
+    Gpu,
+    Disk,
+    Other,
+}
+
+/// 单个温度传感器读数
+#[derive(Debug, Clone)]
+pub struct TempSensor {
+    pub kind: TempKind,
+    pub name: String,
+    pub temp: f64,
+}
+
 /// 监控历史（环形缓冲）
 pub struct MonitorHistory {
     pub samples: VecDeque<MonitorSample>,
@@ -120,6 +137,8 @@ pub struct MonitorHistory {
     pub kernel: String,
     pub cpu_model: String,
     pub cpu_cores_count: usize,
+    /// CPU / GPU / 磁盘等温度传感器
+    pub temps: Vec<TempSensor>,
     pub last_error: Option<String>,
     pub last_update: Option<Instant>,
 }
@@ -138,6 +157,7 @@ impl MonitorHistory {
             kernel: String::new(),
             cpu_model: String::new(),
             cpu_cores_count: 0,
+            temps: Vec::new(),
             last_error: None,
             last_update: None,
         }
@@ -173,6 +193,30 @@ echo '===PROC==='
 ls -d /proc/[0-9]* 2>/dev/null | wc -l
 echo '===TCP==='
 cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -c ' 01 '
+echo '===TEMP==='
+for d in /sys/class/hwmon/hwmon*; do
+  [ -d "$d" ] || continue
+  chip=$(cat "$d/name" 2>/dev/null)
+  model=$(cat "$d/device/model" 2>/dev/null)
+  for f in "$d"/temp*_input; do
+    [ -r "$f" ] || continue
+    val=$(cat "$f" 2>/dev/null)
+    base=${f%_input}
+    label=$(cat "${base}_label" 2>/dev/null)
+    printf 'hwmon|%s|%s|%s|%s\n' "$chip" "$label" "$val" "$model"
+  done
+done
+for d in /sys/class/thermal/thermal_zone*; do
+  [ -d "$d" ] || continue
+  typ=$(cat "$d/type" 2>/dev/null)
+  val=$(cat "$d/temp" 2>/dev/null)
+  printf 'thermal|%s||%s|\n' "$typ" "$val"
+done
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=index,name,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | while IFS=, read -r idx name temp; do
+    printf 'nvidia|%s|%s|%s|\n' "$idx" "$name" "$temp"
+  done
+fi
 echo '===END==='
 "#;
 
@@ -219,6 +263,8 @@ const COLLECT_SCRIPT_WIN: &str = "\
  wmic path Win32_PerfRawData_Tcpip_NetworkInterface get Name,BytesReceivedPersec,BytesSentPersec /format:csv & \
  echo ===WINDISKIO=== & \
  wmic path Win32_PerfRawData_PerfDisk_LogicalDisk get Name,DiskReadBytesPersec,DiskWriteBytesPersec /format:csv & \
+ echo ===WINTEMP=== & \
+ wmic /namespace:\\root\\wmi path MSAcpi_ThermalZoneTemperature get InstanceName,CurrentTemperature /format:csv & \
  echo ===END===";
 
 /// 静态信息（Windows）
@@ -639,6 +685,11 @@ impl MonitorCollector {
             self.history.interfaces = ifaces;
         }
 
+        // 温度（Windows WMI ACPI）
+        if let Some(sec) = sections.get("WINTEMP") {
+            self.history.temps = parse_windows_temps(sec);
+        }
+
         // 磁盘 IO：累计字节数；_Total 与各盘重复，必须跳过
         if let Some(sec) = sections.get("WINDISKIO") {
             let mut read = 0u64;
@@ -890,6 +941,11 @@ impl MonitorCollector {
         // TCP
         if let Some(tcp_sec) = sections.get("TCP") {
             sample.tcp_count = tcp_sec.trim().parse().unwrap_or(0);
+        }
+
+        // 温度（Linux hwmon / thermal_zone / nvidia-smi）
+        if let Some(temp_sec) = sections.get("TEMP") {
+            self.history.temps = parse_temps(temp_sec);
         }
 
         // ── Windows 分支（段名带 WIN 前缀，上面的 POSIX 逻辑不会命中）
@@ -1620,6 +1676,176 @@ fn parse_sections(text: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
+/// 温度类别排序：CPU / GPU / 磁盘 / 其他
+fn temp_kind_rank(kind: TempKind) -> u8 {
+    match kind {
+        TempKind::Cpu => 0,
+        TempKind::Gpu => 1,
+        TempKind::Disk => 2,
+        TempKind::Other => 3,
+    }
+}
+
+/// 按芯片 / 传感器标签粗略归类温度来源
+fn classify_temp(chip: &str, label: &str, extra: &str) -> TempKind {
+    let s = format!("{chip} {label} {extra}").to_lowercase();
+    if s.contains("nvme")
+        || s.contains("drivetemp")
+        || s.contains("composite")
+        || s.contains("disk")
+        || s.contains("ssd")
+        || s.contains("hdd")
+        || s.contains("sata")
+        || s.contains("sas")
+    {
+        TempKind::Disk
+    } else if s.contains("amdgpu")
+        || s.contains("nouveau")
+        || s.contains("radeon")
+        || s.contains("nvidia")
+        || s.contains("gpu")
+        || s.contains("junction")
+        || s.contains("edge")
+    {
+        TempKind::Gpu
+    } else if s.contains("coretemp")
+        || s.contains("k10temp")
+        || s.contains("zenpower")
+        || s.contains("cpu")
+        || s.contains("pkg")
+        || s.contains("package")
+        || s.contains("tctl")
+        || s.contains("tdie")
+        || s.contains("peci")
+        || s.contains("soc_thermal")
+        || s.contains("soc-thermal")
+        || s.contains("cortex")
+        || s.contains("core ")
+    {
+        TempKind::Cpu
+    } else {
+        TempKind::Other
+    }
+}
+
+/// 解析 Linux 温度段：`source|chip|label|raw|extra`
+///
+/// - hwmon / thermal_zone 原始值为毫摄氏度
+/// - nvidia-smi 直接为摄氏度
+fn parse_temps(text: &str) -> Vec<TempSensor> {
+    let mut out: Vec<TempSensor> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.splitn(5, '|').map(str::trim).collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let (kind, name, temp) = match f[0] {
+            "nvidia" => {
+                let Ok(t) = f[3].parse::<f64>() else { continue };
+                let idx = if f[1].is_empty() { "0" } else { f[1] };
+                let name = if f[2].is_empty() {
+                    format!("GPU {idx}")
+                } else {
+                    format!("GPU {idx} ({})", f[2])
+                };
+                (TempKind::Gpu, name, t)
+            }
+            "hwmon" => {
+                let Ok(raw) = f[3].parse::<f64>() else { continue };
+                let chip = f[1];
+                let label = f[2];
+                let extra = f.get(4).copied().unwrap_or("");
+                let kind = classify_temp(chip, label, extra);
+                let name = if !extra.is_empty() && !label.is_empty() {
+                    format!("{extra} {label}")
+                } else if !label.is_empty() {
+                    label.to_string()
+                } else if !extra.is_empty() {
+                    extra.to_string()
+                } else if !chip.is_empty() {
+                    chip.to_string()
+                } else {
+                    "hwmon".to_string()
+                };
+                (kind, name, raw / 1000.0)
+            }
+            "thermal" => {
+                let Ok(raw) = f[3].parse::<f64>() else { continue };
+                let typ = f[1];
+                let kind = classify_temp(typ, "", "");
+                let name = if typ.is_empty() { "thermal".to_string() } else { typ.to_string() };
+                (kind, name, raw / 1000.0)
+            }
+            _ => continue,
+        };
+        if !temp.is_finite() || temp < 0.0 || temp > 150.0 {
+            continue;
+        }
+        out.push(TempSensor { kind, name, temp });
+    }
+
+    // 有 Package/Tctl/Tdie 等汇总温度时，去掉逐核心的 Core N 读数，避免刷屏
+    let has_cpu_summary = out.iter().any(|s| {
+        s.kind == TempKind::Cpu && {
+            let n = s.name.to_lowercase();
+            n.contains("package")
+                || n.contains("tctl")
+                || n.contains("tdie")
+                || n.contains("cpu")
+                || n.contains("soc")
+        }
+    });
+    if has_cpu_summary {
+        out.retain(|s| !(s.kind == TempKind::Cpu && s.name.to_lowercase().starts_with("core ")));
+    }
+
+    out.sort_by(|a, b| {
+        temp_kind_rank(a.kind)
+            .cmp(&temp_kind_rank(b.kind))
+            .then_with(|| b.temp.partial_cmp(&a.temp).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.dedup_by(|a, b| a.kind == b.kind && a.name == b.name);
+    out
+}
+
+/// 解析 Windows `MSAcpi_ThermalZoneTemperature`（单位 0.1K）
+fn parse_windows_temps(text: &str) -> Vec<TempSensor> {
+    let mut out = Vec::new();
+    for row in parse_wmic_csv(text) {
+        let Some(raw) = row
+            .get("CurrentTemperature")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if !(1.0..=5000.0).contains(&raw) {
+            continue;
+        }
+        let temp = raw / 10.0 - 273.15;
+        if !temp.is_finite() || !(0.0..=150.0).contains(&temp) {
+            continue;
+        }
+        let inst = row.get("InstanceName").map(|s| s.trim()).unwrap_or("");
+        let short = inst
+            .rsplit(|c| c == '\\' || c == '/')
+            .next()
+            .unwrap_or(inst);
+        let kind = classify_temp(inst, "", "");
+        let name = if short.is_empty() {
+            "ACPI 温度".to_string()
+        } else {
+            format!("ACPI {short}")
+        };
+        out.push(TempSensor { kind, name, temp });
+    }
+    out
+}
+
 /// 启动后台监控任务。
 /// 须传入运行时 Handle（UI 线程不在 tokio 上下文内，不能直接用 tokio::spawn）。
 pub fn spawn_monitor(
@@ -1894,4 +2120,20 @@ Ethernet adapter \u{672c}\u{5730}\u{8fde}\u{63a5}:\r\n\r\n\
         // 列数不足的行应跳过
         assert!(parse_processes("header\n1 root 0.0\n").is_empty());
     }
+    #[test]
+    fn test_parse_temps() {
+        let text = "hwmon|coretemp|Package id 0|52000|\n\
+hwmon|coretemp|Core 0|48000|\n\
+hwmon|nvme|Composite|39000|Samsung SSD 980\n\
+hwmon|amdgpu|edge|61000|\n\
+thermal|x86_pkg_temp||52000|\n\
+nvidia|0|NVIDIA A100|45|\n";
+        let temps = parse_temps(text);
+        assert!(temps.iter().any(|t| t.kind == TempKind::Cpu && (t.temp - 52.0).abs() < 0.01));
+        assert!(temps.iter().any(|t| t.kind == TempKind::Gpu && (t.temp - 45.0).abs() < 0.01));
+        assert!(temps.iter().any(|t| t.kind == TempKind::Disk && (t.temp - 39.0).abs() < 0.01));
+        // 有 Package 汇总时不应保留 Core 0
+        assert!(!temps.iter().any(|t| t.name == "Core 0"));
+    }
+
 }

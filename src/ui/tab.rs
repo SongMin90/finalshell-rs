@@ -248,6 +248,7 @@ pub struct MonitorSnapshot {
     pub kernel: String,
     pub cpu_model: String,
     pub cores: usize,
+    pub temps: Vec<crate::monitor::TempSensor>,
     pub error: Option<String>,
 }
 

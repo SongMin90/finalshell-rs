@@ -28,6 +28,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab) {
             kernel: c.history.kernel.clone(),
             cpu_model: c.history.cpu_model.clone(),
             cores: c.history.cpu_cores_count,
+            temps: c.history.temps.clone(),
             error: c.history.last_error.clone(),
         });
     }
@@ -41,13 +42,28 @@ pub fn show(ui: &mut Ui, tab: &mut Tab) {
     }
 
     // ── 系统信息
-    if !snap.hostname.is_empty() {
+    let conn_host = tab.profile().map(|p| p.host.clone()).unwrap_or_default();
+    if !snap.hostname.is_empty() || !conn_host.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&snap.hostname).strong());
-            if !snap.os.is_empty() {
-                ui.label(RichText::new(&snap.os).small().color(Color32::GRAY));
+            if !snap.hostname.is_empty() {
+                ui.label(RichText::new(&snap.hostname).strong());
+            }
+            if !conn_host.is_empty() {
+                ui.label(
+                    RichText::new(&conn_host)
+                        .monospace()
+                        .small()
+                        .color(Color32::from_rgb(0x3b, 0x8e, 0xea)),
+                );
+                if ui.small_button("复制").on_hover_text("复制 IP 地址").clicked() {
+                    ui.ctx().copy_text(conn_host.clone());
+                    tab.set_status(format!("已复制 IP: {conn_host}"));
+                }
             }
         });
+        if !snap.os.is_empty() {
+            ui.label(RichText::new(&snap.os).small().color(Color32::GRAY));
+        }
     }
     if !snap.kernel.is_empty() {
         ui.label(RichText::new(format!("内核 {}", snap.kernel)).small().color(Color32::GRAY));
@@ -55,6 +71,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab) {
     if !snap.cpu_model.is_empty() {
         ui.label(RichText::new(format!("{} ({} 核)", snap.cpu_model, snap.cores)).small().color(Color32::GRAY));
     }
+    show_temperatures(ui, &snap.temps);
     ui.separator();
 
     let latest = snap.samples.last().cloned().unwrap_or_default();
@@ -773,6 +790,52 @@ pub fn show_proc_detail(ctx: &egui::Context, tab: &mut Tab) {
         });
     if !open || close {
         tab.proc_detail = None;
+    }
+}
+
+/// 温度摘要：按 CPU / GPU / 磁盘 / 其他 显示最高温度，悬停查看各传感器明细
+fn show_temperatures(ui: &mut Ui, temps: &[crate::monitor::TempSensor]) {
+    use crate::monitor::TempKind;
+    if temps.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("温度").small().color(Color32::GRAY));
+        for kind in [TempKind::Cpu, TempKind::Gpu, TempKind::Disk, TempKind::Other] {
+            let items: Vec<&crate::monitor::TempSensor> =
+                temps.iter().filter(|t| t.kind == kind).collect();
+            if items.is_empty() {
+                continue;
+            }
+            let hottest = items
+                .iter()
+                .max_by(|a, b| a.temp.partial_cmp(&b.temp).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap();
+            let label = match kind {
+                TempKind::Cpu => "CPU",
+                TempKind::Gpu => "GPU",
+                TempKind::Disk => "磁盘",
+                TempKind::Other => "其他",
+            };
+            let text = format!("{label} {:.1}°C", hottest.temp);
+            let details = items
+                .iter()
+                .map(|t| format!("{}: {:.1}°C", t.name, t.temp))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.label(RichText::new(text).small().color(temp_color(hottest.temp)))
+                .on_hover_text(details);
+        }
+    });
+}
+
+fn temp_color(temp: f64) -> Color32 {
+    if temp >= 80.0 {
+        Color32::from_rgb(0xf1, 0x4c, 0x4c)
+    } else if temp >= 65.0 {
+        Color32::from_rgb(0xe5, 0xc0, 0x7b)
+    } else {
+        Color32::from_rgb(0x23, 0xd1, 0x8b)
     }
 }
 
