@@ -348,6 +348,38 @@ def press_key(name):
     print("按键", name)
 
 
+def press_combo(mods, key):
+    """组合键：mods 为逗号分隔的修饰键名（CTRL/SHIFT/ALT），key 为按键名或单字符。"""
+    hwnd = find_window()
+    if not hwnd:
+        print("未找到窗口")
+        return
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.25)
+    mod_vks = []
+    for m in mods.split(","):
+        m = m.strip().upper()
+        if m in VKMAP:
+            mod_vks.append(VKMAP[m])
+    ku = key.strip().upper()
+    vk = VKMAP.get(ku)
+    if vk is None and len(ku) == 1:
+        vk = ord(ku)
+    if vk is None:
+        print("未知按键", key)
+        return
+    for mv in mod_vks:
+        user32.keybd_event(mv, 0, 0, 0)
+        time.sleep(0.03)
+    user32.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.04)
+    user32.keybd_event(vk, 0, KEYUP, 0)
+    for mv in reversed(mod_vks):
+        time.sleep(0.03)
+        user32.keybd_event(mv, 0, KEYUP, 0)
+    print("组合键", "+".join(m.strip().upper() for m in mods.split(",")) + "+" + key)
+
+
 def launch(logfile="gui_run.log"):
     import subprocess
     exe = "target/release/finalshell-rs.exe"
@@ -417,5 +449,7 @@ if __name__ == "__main__":
         type_text(sys.argv[2])
     elif cmd == "key":
         press_key(sys.argv[2])
+    elif cmd == "combo":
+        press_combo(sys.argv[2], sys.argv[3])
     else:
         print(__doc__)
