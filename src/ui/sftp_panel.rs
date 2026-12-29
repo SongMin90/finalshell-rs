@@ -1,9 +1,51 @@
 //! SFTP 双栏文件管理面板 UI。
 
 use crate::sftp::{self, FileEntry};
-use crate::ui::tab::{EditingFile, Tab, TabKind};
+use crate::ui::tab::{DirSizeState, EditingFile, FileSearch, Tab, TabKind, LOCAL_DIR_SIZE_PREFIX};
 use egui::{Color32, RichText, ScrollArea, Sense, Ui};
 use std::path::PathBuf;
+
+/// 发起目录大小计算（远程）：点击大小列的「计算」触发。
+fn start_dir_size(tab: &mut Tab, sftp: &crate::sftp::SftpRef, path: &str) {
+    if matches!(tab.sftp.dir_sizes.get(path), Some(DirSizeState::Calculating)) {
+        return; // 已在计算中
+    }
+    let Some(rt) = tab.async_runtime.clone() else { return };
+    tab.sftp.dir_sizes.insert(path.to_string(), DirSizeState::Calculating);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sftp2 = sftp.clone();
+    let p = path.to_string();
+    rt.spawn(async move {
+        let r = sftp::dir_size(&sftp2, &p).await;
+        let _ = tx.send(r);
+    });
+    tab.sftp.pending_dir_sizes.push((path.to_string(), rx));
+}
+
+/// 发起目录大小计算（本地，后台线程遍历）。
+fn start_dir_size_local(tab: &mut Tab, path: &str) {
+    if matches!(tab.sftp.dir_sizes.get(path), Some(DirSizeState::Calculating)) {
+        return;
+    }
+    tab.sftp.dir_sizes.insert(path.to_string(), DirSizeState::Calculating);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = PathBuf::from(path);
+    std::thread::spawn(move || {
+        let r = sftp::dir_size_local(&p);
+        let _ = tx.send(r);
+    });
+    tab.sftp.pending_dir_sizes.push((path.to_string(), rx));
+}
+
+/// 大小列单元格展示状态：(文本, 颜色, 是否可点击, 悬停提示)
+fn dir_size_cell(state: Option<&DirSizeState>) -> (String, Option<Color32>, bool, &'static str) {
+    match state {
+        Some(DirSizeState::Calculating) => ("计算中…".into(), Some(Color32::GRAY), false, "正在递归统计…"),
+        Some(DirSizeState::Done(n)) => (sftp::human_size(*n), None, true, "点击重新计算文件夹大小"),
+        Some(DirSizeState::Failed) => ("计算失败".into(), Some(Color32::from_rgb(0xf1, 0x4c, 0x4c)), true, "计算失败，点击重试"),
+        None => ("计算".into(), Some(Color32::from_rgb(0x3b, 0x8e, 0xea)), true, "点击计算文件夹大小"),
+    }
+}
 
 /// 渲染 SFTP 面板（底部）。返回需要异步执行的操作。
 pub fn show(ui: &mut Ui, tab: &mut Tab, confirm_delete: bool) {
@@ -428,46 +470,83 @@ fn remote_pane(ui: &mut Ui, tab: &mut Tab, sftp: &crate::sftp::SftpRef) {
                 (Some(u), _) if !u.is_empty() => u.clone(),
                 _ => format!("{}:{}", entry.uid.unwrap_or(0), entry.gid.unwrap_or(0)),
             };
-            let size_h = entry.size_human();
             let kind = file_kind(entry);
             let mtime = entry.mtime_string();
             let perm = entry.perm_string();
+            // 大小列：目录显示「计算」入口（点击后递归统计），文件显示实际大小
+            let (size_h, size_color, size_clickable, size_hover) = if entry.is_dir {
+                dir_size_cell(tab.sftp.dir_sizes.get(&entry.path))
+            } else {
+                (entry.size_human(), None, false, "")
+            };
+            let mut size_rt = RichText::new(size_h).monospace().small();
+            if let Some(c) = size_color {
+                size_rt = size_rt.color(c);
+            }
+            let size_clickable = size_clickable && entry.is_dir;
+            let entry_path = entry.path.clone();
+            let mut size_clicked = false;
+            let mut size_double_clicked = false;
             let resp = selectable_row(ui, is_sel, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_sized([210.0, 18.0], egui::Label::new(rt).truncate());
-                ui.add_sized([78.0, 18.0], egui::Label::new(RichText::new(size_h).monospace().small()));
+                if size_clickable {
+                    let r = ui.add_sized(
+                        [78.0, 18.0],
+                        egui::Label::new(size_rt).sense(Sense::click()),
+                    );
+                    if r.clicked() {
+                        size_clicked = true;
+                    }
+                    if r.double_clicked() {
+                        size_double_clicked = true;
+                    }
+                    r.on_hover_text(size_hover);
+                } else {
+                    ui.add_sized([78.0, 18.0], egui::Label::new(size_rt));
+                }
                 ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(kind).small()));
                 ui.add_sized([126.0, 18.0], egui::Label::new(RichText::new(mtime).monospace().small()));
                 ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(perm).monospace().small()));
                 ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new(owner).small().color(Color32::GRAY)));
             });
-            if resp.clicked() {
-                if ui.input(|i| i.modifiers.ctrl) {
-                    if is_sel {
-                        tab.sftp.remote_selected.retain(|&x| x != i);
-                    } else {
-                        tab.sftp.remote_selected.push(i);
-                    }
-                } else if ui.input(|i| i.modifiers.shift) {
-                    if let Some(&last) = tab.sftp.remote_selected.last() {
-                        let (a, b) = (last.min(i), last.max(i));
-                        tab.sftp.remote_selected = (a..=b).collect();
+            if size_double_clicked {
+                // 双击大小列：只（重新）计算，不进入目录
+                if entry.is_dir {
+                    start_dir_size(tab, sftp, &entry_path);
+                }
+            } else {
+                if resp.clicked() {
+                    if ui.input(|i| i.modifiers.ctrl) {
+                        if is_sel {
+                            tab.sftp.remote_selected.retain(|&x| x != i);
+                        } else {
+                            tab.sftp.remote_selected.push(i);
+                        }
+                    } else if ui.input(|i| i.modifiers.shift) {
+                        if let Some(&last) = tab.sftp.remote_selected.last() {
+                            let (a, b) = (last.min(i), last.max(i));
+                            tab.sftp.remote_selected = (a..=b).collect();
+                        } else {
+                            tab.sftp.remote_selected = vec![i];
+                        }
                     } else {
                         tab.sftp.remote_selected = vec![i];
                     }
-                } else {
-                    tab.sftp.remote_selected = vec![i];
+                }
+                if resp.double_clicked() {
+                    if entry.is_dir {
+                        tab.sftp.remote_path = entry.path.clone();
+                        tab.sftp_refresh_pending = true;
+                        tab.sftp.remote_selected.clear();
+                    } else {
+                        // 双击文件 → 编辑
+                        start_edit(tab, sftp, entry);
+                    }
                 }
             }
-            if resp.double_clicked() {
-                if entry.is_dir {
-                    tab.sftp.remote_path = entry.path.clone();
-                    tab.sftp_refresh_pending = true;
-                    tab.sftp.remote_selected.clear();
-                } else {
-                    // 双击文件 → 编辑
-                    start_edit(tab, sftp, entry);
-                }
+            if size_clicked && !size_double_clicked && entry.is_dir {
+                start_dir_size(tab, sftp, &entry_path);
             }
             resp.on_hover_text(&entry.path);
         }
@@ -536,12 +615,39 @@ fn local_pane(ui: &mut Ui, tab: &mut Tab) {
             if entry.is_dir {
                 rt = rt.color(Color32::from_rgb(0x23, 0xd1, 0x8b));
             }
-            let size_h = entry.size_human();
             let mtime = entry.mtime_string();
+            // 大小列：目录同样提供「计算」入口（本地 key 加前缀避免与远程撞 key）
+            let local_key = format!("{LOCAL_DIR_SIZE_PREFIX}{}", entry.path);
+            let (size_h, size_color, size_clickable, size_hover) = if entry.is_dir {
+                dir_size_cell(tab.sftp.dir_sizes.get(&local_key))
+            } else {
+                (entry.size_human(), None, false, "")
+            };
+            let mut size_rt = RichText::new(size_h).monospace().small();
+            if let Some(c) = size_color {
+                size_rt = size_rt.color(c);
+            }
+            let entry_path = entry.path.clone();
+            let mut size_clicked = false;
+            let mut size_double_clicked = false;
             let resp = selectable_row(ui, is_sel, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_sized([200.0, 18.0], egui::Label::new(rt).truncate());
-                ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(size_h).monospace().small()));
+                if entry.is_dir && size_clickable {
+                    let r = ui.add_sized(
+                        [80.0, 18.0],
+                        egui::Label::new(size_rt).sense(Sense::click()),
+                    );
+                    if r.clicked() {
+                        size_clicked = true;
+                    }
+                    if r.double_clicked() {
+                        size_double_clicked = true;
+                    }
+                    r.on_hover_text(size_hover);
+                } else {
+                    ui.add_sized([80.0, 18.0], egui::Label::new(size_rt));
+                }
                 ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(mtime).monospace().small()));
             });
             if resp.clicked() {
@@ -551,10 +657,13 @@ fn local_pane(ui: &mut Ui, tab: &mut Tab) {
                     tab.sftp.local_selected = vec![i];
                 }
             }
-            if resp.double_clicked() && entry.is_dir {
+            if resp.double_clicked() && entry.is_dir && !size_double_clicked {
                 tab.sftp.local_path = entry.path.clone();
                 refresh_local(tab);
                 tab.sftp.local_selected.clear();
+            }
+            if (size_clicked || size_double_clicked) && entry.is_dir {
+                start_dir_size_local(tab, &entry_path);
             }
             resp.on_hover_text(&entry.path);
         }
@@ -687,6 +796,7 @@ fn start_edit(tab: &mut Tab, sftp: &crate::sftp::SftpRef, entry: &FileEntry) {
         original: String::new(),
         loading: true,
         saving: false,
+        search: FileSearch::default(),
     });
     let (tx, rx) = std::sync::mpsc::channel();
     rt.spawn(async move {

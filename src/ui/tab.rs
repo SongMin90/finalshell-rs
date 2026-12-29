@@ -73,7 +73,26 @@ pub struct SftpPanel {
     pub tree: RemoteTree,
     /// 是否显示本地栏（Java 版默认只显示远程树+列表）
     pub show_local: bool,
+    /// 目录大小计算结果（按路径缓存；大小列的「计算」可点击触发）。
+    /// 本地目录的 key 加 `local:` 前缀，避免与远程路径撞 key。
+    pub dir_sizes: std::collections::HashMap<String, DirSizeState>,
+    /// 待收取的目录大小异步结果：(key, 接收端)
+    pub pending_dir_sizes: Vec<(String, std::sync::mpsc::Receiver<anyhow::Result<u64>>)>,
 }
+
+/// 目录大小计算状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirSizeState {
+    /// 计算中
+    Calculating,
+    /// 计算完成（字节数）
+    Done(u64),
+    /// 计算失败
+    Failed,
+}
+
+/// 本地目录在 dir_sizes 中的 key 前缀（与远程路径区分）
+pub const LOCAL_DIR_SIZE_PREFIX: &str = "local:";
 
 /// 远程目录树节点
 pub struct TreeNode {
@@ -132,6 +151,8 @@ impl Default for SftpPanel {
             sort_asc: true,
             tree: RemoteTree::default(),
             show_local: false,
+            dir_sizes: std::collections::HashMap::new(),
+            pending_dir_sizes: Vec::new(),
         }
     }
 }
@@ -266,6 +287,131 @@ pub struct EditingFile {
     pub original: String,
     pub loading: bool,
     pub saving: bool,
+    /// Ctrl+F 搜索状态
+    pub search: FileSearch,
+}
+
+/// 文件编辑器 Ctrl+F 搜索状态
+#[derive(Clone, Default)]
+pub struct FileSearch {
+    /// 搜索栏是否显示
+    pub open: bool,
+    pub query: String,
+    /// 是否区分大小写
+    pub case_sensitive: bool,
+    /// 所有匹配：(起始字符索引, 结束字符索引)，升序不重叠
+    pub matches: Vec<(usize, usize)>,
+    /// 当前匹配下标
+    pub current: usize,
+    /// 上次搜索使用的 query（与当前 query 不同则需重搜）
+    pub searched_query: String,
+    /// 内容自上次搜索后有改动
+    pub content_dirty: bool,
+    /// 本帧需要给搜索输入框焦点（搜索栏刚打开时置位）
+    pub focus_input: bool,
+    /// 本帧需要跳转到当前匹配（搜索动作置位，TextEdit 渲染后消费）
+    pub goto_pending: bool,
+}
+
+impl EditingFile {
+    /// 按当前 query/内容重新搜索（current 归零）
+    pub fn rescan(&mut self) {
+        let q = self.search.query.clone();
+        let cs = self.search.case_sensitive;
+        self.search.matches = find_matches(&self.content, &q, cs);
+        self.search.searched_query = q;
+        self.search.current = 0;
+        self.search.content_dirty = false;
+    }
+}
+
+/// 在 `content` 中查找 `query` 的全部匹配，返回 (起始字符索引, 结束字符索引) 列表。
+///
+/// - `case_sensitive` 为 false 时忽略大小写；
+/// - 不重叠匹配（命中后跳过整个匹配）；
+/// - 最多返回 20000 个；
+/// - 索引是**字符**索引（egui 的 CCursor 按字符计），不是字节索引。
+pub fn find_matches(content: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    const MAX_MATCHES: usize = 20_000;
+    if query.is_empty() || content.is_empty() {
+        return Vec::new();
+    }
+    let (haystack, needle) = if case_sensitive {
+        (std::borrow::Cow::Borrowed(content), std::borrow::Cow::Borrowed(query))
+    } else {
+        (std::borrow::Cow::Owned(content.to_lowercase()), std::borrow::Cow::Owned(query.to_lowercase()))
+    };
+    if haystack.len() != content.len() {
+        // 小写化改变了字节长度（罕见 Unicode，如 'İ'）：退回逐字符比较，保证索引正确
+        return find_matches_charwise(content, query, case_sensitive, MAX_MATCHES);
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return Vec::new();
+    }
+    // 字节级扫描（UTF-8 下合法 needle 只会命中字符边界，见函数注释）
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + nb.len() <= hb.len() && spans.len() < MAX_MATCHES {
+        if &hb[i..i + nb.len()] == nb {
+            spans.push((i, i + nb.len()));
+            i += nb.len();
+        } else {
+            i += 1;
+        }
+    }
+    // 字节偏移 → 字符索引（一次遍历）
+    let mut result: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    let mut si = 0;
+    let mut ci = 0;
+    let mut cur: Option<(usize, usize)> = None; // (起始字符索引, 结束字节)
+    for (b, _) in content.char_indices() {
+        if let Some((sc, end_byte)) = cur {
+            if b >= end_byte {
+                result.push((sc, ci));
+                cur = None;
+            }
+        }
+        if cur.is_none() && si < spans.len() && spans[si].0 == b {
+            cur = Some((ci, spans[si].1));
+            si += 1;
+        }
+        ci += 1;
+    }
+    if let Some((sc, _)) = cur {
+        result.push((sc, ci));
+    }
+    result
+}
+
+/// 逐字符比较的兜底实现（大小写折叠按单字符近似，索引保持准确）
+fn find_matches_charwise(content: &str, query: &str, case_sensitive: bool, max: usize) -> Vec<(usize, usize)> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let qchars: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.chars().map(fold).collect()
+    };
+    if qchars.is_empty() {
+        return Vec::new();
+    }
+    let cchars: Vec<char> = if case_sensitive {
+        content.chars().collect()
+    } else {
+        content.chars().map(fold).collect()
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + qchars.len() <= cchars.len() && out.len() < max {
+        if cchars[i..i + qchars.len()] == qchars[..] {
+            out.push((i, i + qchars.len()));
+            i += qchars.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 impl Tab {
@@ -661,5 +807,75 @@ impl Tab {
             *state = SessionState::Connecting;
             session.send(crate::ssh::SessionCmd::Reconnect);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_matches_basic_case_insensitive() {
+        let m = find_matches("Hello World hello", "hello", false);
+        // 字符索引：H=0..5（Hello），第 12 位 hello
+        assert_eq!(m, vec![(0, 5), (12, 17)]);
+    }
+
+    #[test]
+    fn find_matches_case_sensitive() {
+        let m = find_matches("Hello World hello", "hello", true);
+        assert_eq!(m, vec![(12, 17)]);
+    }
+
+    #[test]
+    fn find_matches_empty_query() {
+        assert!(find_matches("abc", "", false).is_empty());
+        assert!(find_matches("", "abc", false).is_empty());
+    }
+
+    #[test]
+    fn find_matches_no_match() {
+        assert!(find_matches("abc", "xyz", false).is_empty());
+        assert!(find_matches("ab", "abc", false).is_empty());
+    }
+
+    #[test]
+    fn find_matches_non_overlapping() {
+        // "aaa" 中找 "aa"：不重叠 → 只有 (0,2)
+        let m = find_matches("aaa", "aa", false);
+        assert_eq!(m, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn find_matches_utf8_char_indices() {
+        // 中文/emoji：返回的必须是字符索引而非字节索引
+        let content = "中文abc🎉中文";
+        let m = find_matches(content, "中文", false);
+        // "中文" 出现在字符索引 0 和 6（中=0,文=1,a=2,b=3,c=4,🎉=5,中=6,文=7）
+        assert_eq!(m, vec![(0, 2), (6, 8)]);
+    }
+
+    #[test]
+    fn find_matches_at_end() {
+        let m = find_matches("abcabc", "abc", false);
+        assert_eq!(m, vec![(0, 3), (3, 6)]);
+    }
+
+    #[test]
+    fn rescan_updates_matches_and_resets_current() {
+        let mut ef = EditingFile {
+            path: "/tmp/x.txt".into(),
+            content: "foo foo".into(),
+            original: "foo foo".into(),
+            loading: false,
+            saving: false,
+            search: FileSearch::default(),
+        };
+        ef.search.query = "foo".into();
+        ef.rescan();
+        assert_eq!(ef.search.matches.len(), 2);
+        assert_eq!(ef.search.current, 0);
+        assert!(!ef.search.content_dirty);
+        assert_eq!(ef.search.searched_query, "foo");
     }
 }

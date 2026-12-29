@@ -223,6 +223,67 @@ pub async fn chmod_remote(sftp: &SftpSession, path: &str, mode: u32) -> anyhow::
     Ok(())
 }
 
+/// 目录大小递归的最大深度（超深目录按 0 处理，防止无限递归）
+const DIR_SIZE_MAX_DEPTH: usize = 48;
+
+/// 递归计算远程目录总大小（字节）。
+///
+/// - 符号链接不跟进（避免环）；
+/// - 子目录读取失败（如权限不足）跳过并记日志，不中断整体统计。
+pub async fn dir_size(sftp: &SftpSession, path: &str) -> anyhow::Result<u64> {
+    dir_size_recursive(sftp, path, 0).await
+}
+
+async fn dir_size_recursive(sftp: &SftpSession, path: &str, depth: usize) -> anyhow::Result<u64> {
+    if depth > DIR_SIZE_MAX_DEPTH {
+        return Ok(0);
+    }
+    let entries = list_remote(sftp, path, true).await?;
+    let mut total = 0u64;
+    for e in entries {
+        if e.is_symlink {
+            continue;
+        }
+        if e.is_dir {
+            match Box::pin(dir_size_recursive(sftp, &e.path, depth + 1)).await {
+                Ok(n) => total += n,
+                Err(err) => log::warn!("统计目录大小跳过 {}: {err:#}", e.path),
+            }
+        } else {
+            total += e.size;
+        }
+    }
+    Ok(total)
+}
+
+/// 递归计算本地目录总大小（字节）。符号链接不跟进；子目录失败跳过。
+pub fn dir_size_local(path: &Path) -> anyhow::Result<u64> {
+    dir_size_local_recursive(path, 0)
+}
+
+fn dir_size_local_recursive(path: &Path, depth: usize) -> anyhow::Result<u64> {
+    if depth > DIR_SIZE_MAX_DEPTH {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            match dir_size_local_recursive(&entry.path(), depth + 1) {
+                Ok(n) => total += n,
+                Err(err) => log::warn!("统计目录大小跳过 {}: {err:#}", entry.path().display()),
+            }
+        } else {
+            total += entry.metadata()?.len();
+        }
+    }
+    Ok(total)
+}
+
 /// 获取远程当前目录（canonicalize）
 pub async fn remote_home(sftp: &SftpSession) -> String {
     sftp.canonicalize(".".to_string())
@@ -232,3 +293,43 @@ pub async fn remote_home(sftp: &SftpSession) -> String {
 }
 
 pub type SftpRef = Arc<SftpSession>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_size_local_sums_files_recursive() {
+        let root = std::env::temp_dir().join(format!("finalshell_rs_dirsize_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("a.txt"), vec![0u8; 100]).unwrap();
+        std::fs::write(root.join("sub/b.txt"), vec![0u8; 250]).unwrap();
+        std::fs::write(root.join("sub/deep/c.bin"), vec![0u8; 7]).unwrap();
+
+        let total = dir_size_local(&root).unwrap();
+        assert_eq!(total, 357);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dir_size_local_empty_dir() {
+        let root = std::env::temp_dir().join(format!("finalshell_rs_dirsize_empty_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(dir_size_local(&root).unwrap(), 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dir_size_local_missing_dir_errors() {
+        let root = std::env::temp_dir().join(format!("finalshell_rs_dirsize_missing_{}", uuid::Uuid::new_v4()));
+        assert!(dir_size_local(&root).is_err());
+    }
+
+    #[test]
+    fn normalize_remote_unchanged() {
+        assert_eq!(normalize_remote("/var/log", "app.log"), "/var/log/app.log");
+        assert_eq!(normalize_remote("/var/log", ".."), "/var");
+        assert_eq!(normalize_remote("/", "etc"), "/etc");
+    }
+}

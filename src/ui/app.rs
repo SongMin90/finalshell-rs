@@ -5,7 +5,7 @@ use super::ai_settings_window::{self, AiSettingsDraft};
 use super::conn_editor::ConnEditor;
 use super::sidebar::{self, SidebarAction};
 use super::snippets::SnippetsPanel;
-use super::tab::{Dialog, Tab, TabKind};
+use super::tab::{Dialog, DirSizeState, Tab, TabKind};
 use super::{fonts, monitor_panel, sftp_panel, settings_window, theme};
 use crate::ai::AiStore;
 use crate::config::{ConfigStore, ConnectionProfile, KnownHost, Vault};
@@ -322,6 +322,8 @@ impl App {
                                 let text = String::from_utf8_lossy(&bytes).into_owned();
                                 ef.content = text.clone();
                                 ef.original = text;
+                                // 内容经异步加载而非 TextEdit 输入，手动标记搜索需重算
+                                ef.search.content_dirty = true;
                             }
                             Err(e) => {
                                 tab.set_status(format!("读取文件失败: {e:#}"));
@@ -331,6 +333,27 @@ impl App {
                     }
                     tab.pending_edit_load = None;
                 }
+            }
+            // 目录大小计算结果回收
+            if !tab.sftp.pending_dir_sizes.is_empty() {
+                let pend = std::mem::take(&mut tab.sftp.pending_dir_sizes);
+                let mut still_pending = Vec::new();
+                for (key, rx) in pend {
+                    match rx.try_recv() {
+                        Ok(Ok(size)) => {
+                            tab.sftp.dir_sizes.insert(key, DirSizeState::Done(size));
+                        }
+                        Ok(Err(e)) => {
+                            tab.sftp.dir_sizes.insert(key, DirSizeState::Failed);
+                            tab.set_status(format!("计算文件夹大小失败: {e:#}"));
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            tab.sftp.dir_sizes.insert(key, DirSizeState::Failed);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => still_pending.push((key, rx)),
+                    }
+                }
+                tab.sftp.pending_dir_sizes = still_pending;
             }
         }
     }
@@ -700,15 +723,127 @@ impl App {
                     if ui.button("关闭").clicked() {
                         close = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("⌕ 搜索")
+                            .on_hover_text("查找 (Ctrl+F)")
+                            .clicked()
+                        {
+                            ef.search.open = !ef.search.open;
+                            if ef.search.open {
+                                ef.search.focus_input = true;
+                            }
+                        }
+                    });
                 });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut ef.content)
-                            .font(egui::FontId::monospace(13.0))
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(25)
-                            .code_editor(),
-                    );
+
+                // ── 搜索栏（Ctrl+F 或工具栏按钮打开）
+                if ef.search.open {
+                    // 内容在搜索后又被修改（含异步加载完成）：保持当前下标重搜
+                    if ef.search.content_dirty && !ef.search.query.is_empty() {
+                        let prev = ef.search.current;
+                        ef.rescan();
+                        ef.search.current = prev.min(ef.search.matches.len().saturating_sub(1));
+                    }
+                    let mut go_next = false;
+                    let mut go_prev = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("⌕").strong());
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut ef.search.query)
+                                .hint_text("查找…（回车下一个 / Shift+回车上一个）")
+                                .desired_width(220.0)
+                                .font(egui::FontId::monospace(13.0)),
+                        );
+                        if ef.search.focus_input {
+                            resp.request_focus();
+                            ef.search.focus_input = false;
+                        }
+                        // query 变化：立即重搜（不跳转，避免打字时视图乱跳）
+                        if resp.changed() && ef.search.query != ef.search.searched_query {
+                            ef.rescan();
+                        }
+                        if ui
+                            .small_button("▲")
+                            .on_hover_text("上一个 (Shift+回车)")
+                            .clicked()
+                        {
+                            go_prev = true;
+                        }
+                        if ui
+                            .small_button("▼")
+                            .on_hover_text("下一个 (回车)")
+                            .clicked()
+                        {
+                            go_next = true;
+                        }
+                        let aa_resp = ui.checkbox(&mut ef.search.case_sensitive, "Aa")
+                            .on_hover_text("区分大小写");
+                        if aa_resp.changed() {
+                            // 大小写模式切换：保持当前下标（越界则夹住）重搜
+                            let prev = ef.search.current;
+                            ef.rescan();
+                            ef.search.current = prev.min(ef.search.matches.len().saturating_sub(1));
+                        }
+                        if ef.search.query.is_empty() {
+                            // 不显示计数
+                        } else if ef.search.matches.is_empty() {
+                            ui.colored_label(Color32::GRAY, "无匹配");
+                        } else {
+                            ui.label(format!(
+                                "{}/{}",
+                                ef.search.current + 1,
+                                ef.search.matches.len()
+                            ));
+                        }
+                        if ui.small_button("✕").on_hover_text("关闭 (Esc)").clicked() {
+                            ef.search.open = false;
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if ui.input(|i| i.modifiers.shift) {
+                                go_prev = true;
+                            } else {
+                                go_next = true;
+                            }
+                        }
+                    });
+                    // Esc 关闭搜索栏的逻辑在 handle_global_keys（帧开始）处理
+                    if go_prev || go_next {
+                        if ef.search.query != ef.search.searched_query || ef.search.content_dirty {
+                            ef.rescan();
+                        }
+                        if !ef.search.matches.is_empty() {
+                            // 重搜后 current=0 即第一个匹配（已高亮），▼/▲ 从当前环形推进
+                            let n = ef.search.matches.len();
+                            ef.search.current = if go_next {
+                                (ef.search.current + 1) % n
+                            } else {
+                                (ef.search.current + n - 1) % n
+                            };
+                            ef.search.goto_pending = true;
+                        }
+                    }
+                }
+
+                // ── 正文
+                egui::ScrollArea::vertical().id_salt("file_editor_scroll").show(ui, |ui| {
+                    let mut te_out = egui::TextEdit::multiline(&mut ef.content)
+                        .font(egui::FontId::monospace(13.0))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(25)
+                        .code_editor()
+                        .show(ui);
+                    // 用户编辑了正文：标记搜索需重算（搜索栏在上方，下一帧处理）
+                    if te_out.response.changed() {
+                        ef.search.content_dirty = true;
+                    }
+                    if ef.search.open && !ef.search.query.is_empty() && !ef.search.matches.is_empty() {
+                        paint_search_highlights(ui, &te_out, &ef.search);
+                        if ef.search.goto_pending {
+                            ef.search.goto_pending = false;
+                            jump_to_match(ui, &mut te_out, &ef.search);
+                        }
+                    }
                 });
             });
         if save {
@@ -1138,6 +1273,47 @@ impl App {
             }
         }
 
+        // Ctrl+F：文件编辑器内搜索（仅当编辑器窗口打开时消费，避免吞掉其他控件的按键）
+        let editor_open = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.editing_file.is_some())
+            .unwrap_or(false);
+        if editor_open {
+            let mut toggle_search = false;
+            ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::CTRL, egui::Key::F) {
+                    toggle_search = true;
+                }
+            });
+            if toggle_search {
+                if let Some(ef) = self.tabs[self.active_tab].editing_file.as_mut() {
+                    ef.search.open = !ef.search.open;
+                    if ef.search.open {
+                        ef.search.focus_input = true;
+                    }
+                }
+            }
+            // Esc 关闭搜索栏：必须在帧开始处理 —— egui 默认会因 Esc 清空控件焦点，
+            // 随后终端视图抢回键盘焦点并吞掉本帧所有按下按键，
+            // 等到编辑器窗口渲染时就再也收不到 Esc 了。
+            let search_open = self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| t.editing_file.as_ref())
+                .map(|ef| ef.search.open)
+                .unwrap_or(false);
+            if search_open {
+                let esc =
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                if esc {
+                    if let Some(ef) = self.tabs[self.active_tab].editing_file.as_mut() {
+                        ef.search.open = false;
+                    }
+                }
+            }
+        }
+
         // Ctrl+T 新建连接, Ctrl+W 关闭标签, Ctrl+Tab 切换
         let mut new_conn = false;
         let mut close_tab = false;
@@ -1384,6 +1560,103 @@ pub fn toggle_button(text: &str, on: bool) -> egui::Button<'static> {
     } else {
         btn
     }
+}
+
+/// 在编辑器正文上绘制搜索匹配高亮（半透明覆盖层，不依赖 TextEdit 焦点）。
+fn paint_search_highlights(
+    ui: &egui::Ui,
+    te_out: &egui::widgets::text_edit::TextEditOutput,
+    search: &super::tab::FileSearch,
+) {
+    let font_id = egui::FontId::monospace(13.0);
+    let row_height = ui.fonts_mut(|f| f.row_height(&font_id));
+    let galley = &te_out.galley;
+    // galley 内部坐标 → 屏幕坐标的平移量（与 TextEdit 内部 scroll_to_rect 的算法一致）
+    let offset = te_out.galley_pos.to_vec2() - egui::vec2(galley.rect.left(), 0.0);
+    let cur_idx = search.current.min(search.matches.len() - 1);
+    // 高亮数量上限：避免超多匹配时绘制过慢
+    let draw_cap = search.matches.len().min(1000);
+    for (mi, &(sc, ec)) in search.matches.iter().enumerate().take(draw_cap) {
+        let rect = match_rect(galley, sc, ec, row_height, offset);
+        let Some(rect) = rect else { continue };
+        let is_cur = mi == cur_idx;
+        let fill = if is_cur {
+            Color32::from_rgba_unmultiplied(0xe5, 0xc0, 0x7b, 110)
+        } else {
+            Color32::from_rgba_unmultiplied(0x3b, 0x8e, 0xea, 55)
+        };
+        ui.painter().rect_filled(rect, 2.0, fill);
+        if is_cur {
+            ui.painter().rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0, Color32::from_rgb(0xe5, 0xc0, 0x7b)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+/// 跳转到当前匹配：选中该段文本（便于 Ctrl+C）并把视图滚到匹配处居中。
+fn jump_to_match(
+    ui: &egui::Ui,
+    te_out: &mut egui::widgets::text_edit::TextEditOutput,
+    search: &super::tab::FileSearch,
+) {
+    use egui::text::CCursor;
+
+    let Some(&(sc, ec)) = search.matches.get(search.current.min(search.matches.len() - 1)) else {
+        return;
+    };
+    let font_id = egui::FontId::monospace(13.0);
+    let row_height = ui.fonts_mut(|f| f.row_height(&font_id));
+    let galley = &te_out.galley;
+    let offset = te_out.galley_pos.to_vec2() - egui::vec2(galley.rect.left(), 0.0);
+
+    // 选中匹配段（下一帧 TextEdit 加载该状态；有焦点时会绘制原生选区）
+    let range = egui::text::CCursorRange::two(CCursor::new(sc), CCursor::new(ec));
+    te_out.state.cursor.set_char_range(Some(range));
+    te_out.state.clone().store(ui.ctx(), te_out.response.id);
+
+    if let Some(rect) = match_rect(galley, sc, ec, row_height, offset) {
+        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+    }
+}
+
+/// 计算某个匹配段（字符索引 sc..ec）在屏幕坐标系中的高亮矩形。
+/// 跨行匹配时只高亮首行剩余部分。
+fn match_rect(
+    galley: &egui::Galley,
+    sc: usize,
+    ec: usize,
+    row_height: f32,
+    offset: egui::Vec2,
+) -> Option<egui::Rect> {
+    use egui::text::CCursor;
+    use egui::text_selection::text_cursor_state::cursor_rect;
+
+    let r1 = cursor_rect(galley, &CCursor::new(sc), row_height);
+    let r2 = cursor_rect(galley, &CCursor::new(ec), row_height);
+    let same_row = (r2.min.y - r1.min.y).abs() < 0.5;
+    let x_max = if same_row {
+        r2.min.x
+    } else {
+        // 跨行匹配：高亮首行从匹配处到行尾
+        let y_mid = (r1.min.y + r1.max.y) / 2.0;
+        galley
+            .rows
+            .iter()
+            .find(|row| row.min_y() <= y_mid && y_mid <= row.max_y())
+            .map(|row| row.rect().right())
+            .unwrap_or(r1.max.x + row_height * 3.0)
+    };
+    if x_max <= r1.min.x {
+        return None;
+    }
+    Some(egui::Rect::from_min_max(
+        egui::pos2(r1.min.x, r1.min.y) + offset,
+        egui::pos2(x_max, r1.max.y) + offset,
+    ))
 }
 
 /// 拖拽分隔条描边：拖拽/悬停时高亮。
